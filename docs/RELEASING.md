@@ -15,8 +15,8 @@ The workspace publishes **nine packages** from one tag. Releases run over **npm 
 | `@ultra-cmd/cmd-profiles` | the `cmd-profiles` launcher for running several Command Code identities on one machine | new scope |
 | `@ultra-cmd/deepstack` | pstack's full engineering workflow — the `deep-mode` router, 35 skills, 24 principles, 22 playbooks, agents, and guide | new scope |
 
-`@nntoan/proflow` **depends on** six of the `@ultra-cmd/*` packages (not `cmd-profiles` or
-`deepstack`, which are installed separately), so publishing order matters: the installer goes last, or a consumer can resolve it
+`@nntoan/proflow` **depends on** seven of the `@ultra-cmd/*` packages (not `cmd-profiles`, which is
+installed separately), so publishing order matters: the installer goes last, or a consumer can resolve it
 before the payloads it copies exist. The workflow handles this; do the same when publishing by hand.
 
 ---
@@ -53,8 +53,8 @@ npm publish --access public --workspace @ultra-cmd/mod-cursor
 npm publish --access public --workspace @ultra-cmd/mod-gh
 npm publish --access public --workspace @ultra-cmd/mod-orca
 npm publish --access public --workspace @ultra-cmd/cmd-profiles   # independent: no one depends on it
-npm publish --access public --workspace @ultra-cmd/deepstack      # independent: no one depends on it
-npm publish --access public --workspace @nntoan/proflow   # last: it depends on the six payloads above
+npm publish --access public --workspace @ultra-cmd/deepstack
+npm publish --access public --workspace @nntoan/proflow   # last: it depends on the seven payloads above
 ```
 
 Notes:

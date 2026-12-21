@@ -99,6 +99,25 @@ check('detection survives the manifest being deleted', () => {
 	assert.deepEqual(seen.packs.mods.slice().sort(), ['codegraph', 'gh']);
 });
 
+check('detectInstalled reads a hand-built deepstack scope', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'proflow-deepstack-detect-'));
+	try {
+		touch(join(dir, 'mods', 'deepstack.ts'));
+		touch(join(dir, 'skills', 'deep-mode', 'SKILL.md'));
+		touch(join(dir, 'agents', 'deep-agent.md'));
+		mkdirSync(join(dir, 'docs', 'deepstack'), {recursive: true});
+
+		const seen = detectInstalled(dir);
+		assert.equal(seen.packs.deepstack, true);
+		assert.ok(seen.artifacts.deepstack.skills.includes('deep-mode'));
+		assert.ok(seen.artifacts.deepstack.agents.includes('deep-agent'));
+		assert.deepEqual(seen.artifacts.deepstack.docs, ['deepstack']);
+		assert.equal(seen.artifacts.deepstack.mod, 'deepstack.ts');
+	} finally {
+		rmSync(dir, {recursive: true, force: true});
+	}
+});
+
 check('a re-run with no flags keeps the installed mods', () => {
 	const proj = tempProject('proflow-keep-');
 	const run = runIn(proj);
@@ -233,6 +252,67 @@ check('--magento2 installs the m2 pack and wires the guard hook', () => {
 	assert.ok(!existsSync(join(cc, 'settings.json')), 'a settings.json we created must not be left empty');
 });
 
+check('--deepstack installs the full pack, tracks ownership, keeps it on re-run, drops it when deselected, and uninstalls cleanly', () => {
+	const projDs = tempProject('proflow-deepstack-');
+	const runDs = runIn(projDs);
+	const ccDs = join(projDs, '.commandcode');
+	try {
+		assert.equal(runDs('install', '--yes', '--deepstack').status, 0);
+		const source = join(ROOT, 'packages', 'deepstack');
+		const expectedSkills = readdirSync(join(source, 'skills')).filter(name =>
+			existsSync(join(source, 'skills', name, 'SKILL.md')),
+		);
+		assert.equal(expectedSkills.length, 59);
+		for (const name of expectedSkills) {
+			assert.ok(existsSync(join(ccDs, 'skills', name, 'SKILL.md')), `missing deepstack skill ${name}`);
+		}
+		assert.ok(existsSync(join(ccDs, 'skills', 'deep-mode', 'worker.md')));
+		assert.ok(existsSync(join(ccDs, 'skills', 'deep-mode', 'playbooks', 'feature.md')));
+		assert.ok(existsSync(join(ccDs, 'skills', 'statechart', 'scripts', 'statechart.ts')));
+		assert.ok(existsSync(join(ccDs, 'agents', 'deep-agent.md')));
+		assert.ok(existsSync(join(ccDs, 'agents', 'comment-sicko.md')));
+		assert.ok(existsSync(join(ccDs, 'docs', 'deepstack', 'README.md')));
+		assert.ok(existsSync(join(ccDs, 'docs', 'deepstack', '01-setup.md')));
+		assert.ok(existsSync(join(ccDs, 'mods', 'deepstack.ts')));
+		assert.equal(
+			readFileSync(join(ccDs, 'mods', 'deepstack.ts'), 'utf8'),
+			readFileSync(join(source, 'mods', 'deepstack.ts'), 'utf8'),
+		);
+
+		const m = JSON.parse(readFileSync(join(ccDs, 'proflow.manifest.json'), 'utf8'));
+		assert.equal(m.packs.deepstack, true);
+		assert.deepEqual(m.deepstack.skills.slice().sort(), expectedSkills.slice().sort());
+		assert.deepEqual(m.deepstack.agents.slice().sort(), ['comment-sicko', 'deep-agent']);
+		assert.deepEqual(m.deepstack.docs, ['deepstack']);
+		assert.ok(m.mods.includes('deepstack.ts'));
+		assert.match(ok(runDs('status')), /deepstack/);
+
+		const seen = detectInstalled(ccDs);
+		assert.equal(seen.packs.deepstack, true);
+		assert.ok(seen.artifacts.deepstack.skills.includes('deep-mode'));
+
+		assert.equal(runDs('install', '--yes').status, 0);
+		assert.ok(existsSync(join(ccDs, 'mods', 'deepstack.ts')), 're-run must keep detected deepstack');
+		assert.ok(existsSync(join(ccDs, 'skills', 'deep-mode', 'SKILL.md')));
+
+		assert.equal(runDs('install', '--yes', '--no-deepstack').status, 0);
+		assert.ok(!existsSync(join(ccDs, 'mods', 'deepstack.ts')));
+		assert.ok(!existsSync(join(ccDs, 'skills', 'deep-mode')));
+		assert.ok(!existsSync(join(ccDs, 'agents', 'deep-agent.md')));
+		assert.ok(!existsSync(join(ccDs, 'docs', 'deepstack')));
+		assert.ok(existsSync(join(ccDs, 'skills', 'idea-refine', 'SKILL.md')));
+		assert.equal(JSON.parse(readFileSync(join(ccDs, 'proflow.manifest.json'), 'utf8')).packs.deepstack, false);
+
+		assert.equal(runDs('install', '--yes', '--deepstack').status, 0);
+		assert.equal(runDs('uninstall').status, 0);
+		assert.ok(!existsSync(join(ccDs, 'skills', 'deep-mode')));
+		assert.ok(!existsSync(join(ccDs, 'mods', 'deepstack.ts')));
+		assert.ok(!existsSync(join(ccDs, 'docs', 'deepstack')));
+	} finally {
+		rmSync(projDs, {recursive: true, force: true});
+	}
+});
+
 check('every vendored magento skill has a parseable description', () => {
 	// Command Code drops a skill whose `description:` is a plain multi-line scalar
 	// containing ": " — assert the sync normalised them all.
@@ -258,6 +338,7 @@ check('the CLI defaults to help, reports --version, and never installs bare', ()
 	const bare = (...args) => spawnSync(process.execPath, [INSTALLER, ...args], {encoding: 'utf8'});
 	assert.match(bare('--version').stdout, new RegExp(pkg.version.replace(/\./g, '\\.')));
 	assert.match(bare().stdout, /proflow install/);
+	assert.match(bare('--help').stdout, /--deepstack/);
 
 	const empty = mkdtempSync(join(tmpdir(), 'proflow-bare-'));
 	spawnSync(process.execPath, [INSTALLER], {cwd: empty, encoding: 'utf8'});

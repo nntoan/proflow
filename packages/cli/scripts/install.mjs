@@ -128,13 +128,32 @@ export function detectInstalled(ccDir, {scope} = {}) {
 		if (scope && scope !== 'global' && MODS[id].globalOnly) return false;
 		return existsSync(join(modsDir, basename(MODS[id].file)));
 	});
+	const deepstackDir = findPackage('deepstack', 'skills');
+	const deepstackSourceSkills = deepstackDir
+		? listing(join(deepstackDir, 'skills')).filter(name => existsSync(join(deepstackDir, 'skills', name, 'SKILL.md')))
+		: [];
+	const deepstackSourceAgents = deepstackDir
+		? listing(join(deepstackDir, 'agents'))
+				.filter(name => name.endsWith('.md'))
+				.map(name => name.replace(/\.md$/, ''))
+		: [];
+	const deepstackSkills = deepstackSourceSkills.filter(name => existsSync(join(ccDir, 'skills', name, 'SKILL.md')));
+	const deepstackAgents = deepstackSourceAgents.filter(name => existsSync(join(ccDir, 'agents', `${name}.md`)));
+	const deepstackDocs = existsSync(join(ccDir, 'docs', 'deepstack')) ? ['deepstack'] : [];
+	const deepstackMod = existsSync(join(modsDir, 'deepstack.ts')) ? 'deepstack.ts' : null;
+	const deepstack =
+		Boolean(deepstackMod) || deepstackSkills.length > 0 || deepstackAgents.length > 0 || deepstackDocs.length > 0;
 	const coreDirs = ['commands', 'skills', 'references', 'agents', 'docs'];
 	return {
 		core:
 			coreDirs.some(dir => listing(join(ccDir, dir)).length > 0) ||
 			existsSync(join(modsDir, 'proflow.ts')),
-		packs: {magento2: m2Skills.length > 0 || hook, mods: modIds},
-		artifacts: {mods: modIds, magento2: {skills: m2Skills, hook}},
+		packs: {magento2: m2Skills.length > 0 || hook, deepstack, mods: modIds},
+		artifacts: {
+			mods: modIds,
+			magento2: {skills: m2Skills, hook},
+			deepstack: {skills: deepstackSkills, agents: deepstackAgents, docs: deepstackDocs, mod: deepstackMod},
+		},
 	};
 }
 
@@ -176,6 +195,13 @@ export async function removeObserved(ccDir, keep, opts) {
 		}
 		drop(join(ccDir, 'hooks', 'm2'));
 		removed.push('magento2');
+	}
+	if (observed.packs.deepstack && !keep.deepstack) {
+		for (const name of observed.artifacts.deepstack.skills) drop(join(ccDir, 'skills', name));
+		for (const name of observed.artifacts.deepstack.agents) drop(join(ccDir, 'agents', `${name}.md`));
+		for (const name of observed.artifacts.deepstack.docs) drop(join(ccDir, 'docs', name));
+		if (observed.artifacts.deepstack.mod) drop(join(ccDir, 'mods', observed.artifacts.deepstack.mod));
+		removed.push('deepstack');
 	}
 	return removed;
 }
@@ -246,6 +272,7 @@ function parseArgs(argv) {
 		force: false,
 		dryRun: false,
 		magento2: undefined, // undefined = ask (or default off with --yes)
+		deepstack: undefined, // undefined = ask (or default off with --yes)
 		mods: undefined, // undefined = ask
 	};
 	for (let i = 0; i < argv.length; i += 1) {
@@ -257,6 +284,8 @@ function parseArgs(argv) {
 		else if (arg === '--dry-run') opts.dryRun = true;
 		else if (arg === '--magento2') opts.magento2 = true;
 		else if (arg === '--no-magento2') opts.magento2 = false;
+		else if (arg === '--deepstack') opts.deepstack = true;
+		else if (arg === '--no-deepstack') opts.deepstack = false;
 		else if (arg === '--no-holidays') opts.noHolidays = true;
 		else if (arg === '--mod') {
 			opts.mods = (argv[++i] ?? '')
@@ -280,7 +309,7 @@ function usage() {
   (also: \`npx @nntoan/proflow install\`)
 
   proflow install   [--global] [--project <dir>] [--yes] [--force] [--dry-run]
-                    [--magento2] [--mod codegraph,cursor,gh,orca]
+                    [--magento2] [--deepstack] [--mod codegraph,cursor,gh,orca]
   proflow uninstall [--global] [--dry-run]
   proflow status    [--global]
   proflow --version
@@ -710,6 +739,13 @@ function validateManifestForUninstall(ccDir, manifest) {
 		checkList(manifest.magento2.skills, 'skills', {label: 'magento2.skills'});
 		checkList(manifest.magento2.commands, 'commands', {ext: '.md', label: 'magento2.commands'});
 		checkList(manifest.magento2.agents, 'agents', {ext: '.md', label: 'magento2.agents'});
+	}
+
+	if (manifest.deepstack !== undefined && manifest.deepstack !== null) {
+		if (!isObj(manifest.deepstack)) throw new Error('invalid manifest deepstack: must be an object');
+		checkList(manifest.deepstack.skills, 'skills', {label: 'deepstack.skills'});
+		checkList(manifest.deepstack.agents, 'agents', {ext: '.md', label: 'deepstack.agents'});
+		checkList(manifest.deepstack.docs, 'docs', {label: 'deepstack.docs'});
 	}
 
 	const checkCursorSection = (section, prefix) => {
@@ -2001,6 +2037,12 @@ export function buildPlan(opts, selection) {
 		else plan.magento2 = {dir: m2, ccDir};
 	}
 
+	if (selection.deepstack) {
+		const deepstack = findPackage('deepstack', 'mods/deepstack.ts');
+		if (!deepstack) plan.problems.push('the deepstack pack was not found next to the installer');
+		else plan.deepstack = {dir: deepstack, ccDir};
+	}
+
 	for (const name of selection.mods) {
 		const spec = MODS[name];
 		if (!spec) {
@@ -2129,14 +2171,14 @@ function removeHookEntries(file, commands, dryRun) {
 export function applyPlan(plan, opts, {onStep, onPhase} = {}) {
 	const prev = readManifest(plan.ccDir);
 	const owned = {
-		skills: new Set([...(prev?.skills ?? []), ...(prev?.magento2?.skills ?? [])]),
-		agents: new Set([...(prev?.agents ?? []), ...(prev?.magento2?.agents ?? [])]),
+		skills: new Set([...(prev?.skills ?? []), ...(prev?.magento2?.skills ?? []), ...(prev?.deepstack?.skills ?? [])]),
+		agents: new Set([...(prev?.agents ?? []), ...(prev?.magento2?.agents ?? []), ...(prev?.deepstack?.agents ?? [])]),
 		commands: new Set([...(prev?.commands ?? []), ...(prev?.magento2?.commands ?? [])]),
 		references: new Set(prev?.references ?? []),
-		docs: new Set(prev?.docs ?? []),
+		docs: new Set([...(prev?.docs ?? []), ...(prev?.deepstack?.docs ?? [])]),
 		mod: new Set(prev?.mods ?? []),
 	};
-	const result = {skills: [], agents: [], commands: [], references: [], docs: [], mods: [], magento2: null, config: null, skipped: [], scripts: []};
+	const result = {skills: [], agents: [], commands: [], references: [], docs: [], mods: [], magento2: null, deepstack: null, config: null, skipped: [], scripts: []};
 
 	// Phase 1: a record exists before any content does, so an interrupted install leaves something
 	// that says so rather than content nothing describes. The lists are the *intended* names — the
@@ -2259,6 +2301,43 @@ export function applyPlan(plan, opts, {onStep, onPhase} = {}) {
 		result.magento2 = m2;
 	}
 
+	if (plan.deepstack) {
+		const {dir, ccDir: targetCc} = plan.deepstack;
+		const deepstack = {skills: [], agents: [], docs: []};
+		const sub = [
+			{key: 'skills', src: join(dir, 'skills'), dest: join(targetCc, 'skills'), kind: 'dirs', label: 'skill'},
+			{key: 'agents', src: join(dir, 'agents'), dest: join(targetCc, 'agents'), kind: 'files', ext: '.md', label: 'agent'},
+		];
+		for (const step of sub) {
+			onStep?.(`deepstack ${step.key}`);
+			const {placed} = placeStep(step, {dryRun: opts.dryRun, force: opts.force, owned: owned[step.key]});
+			deepstack[step.key] = placed;
+		}
+		const guideSrc = join(dir, 'docs', 'guide');
+		if (existsSync(guideSrc)) {
+			onStep?.('deepstack docs');
+			const guideDest = join(targetCc, 'docs', 'deepstack');
+			const mine = owned.docs?.has('deepstack');
+			if (existsSync(guideDest) && !mine && !opts.force) {
+				result.skipped.push('docs/deepstack');
+			} else {
+				copyDirInto(guideSrc, guideDest, opts.dryRun);
+				deepstack.docs = ['deepstack'];
+			}
+		}
+		onStep?.('deepstack mod');
+		const modName = 'deepstack.ts';
+		const modSrc = join(dir, 'mods', modName);
+		const modDest = join(targetCc, 'mods', modName);
+		if (existsSync(modDest) && !owned.mod?.has(modName) && !opts.force) {
+			result.skipped.push(modName);
+		} else {
+			if (!opts.dryRun) copyFileAtomic(modSrc, modDest, 0o644, {ccDir: targetCc});
+			if (!result.mods.includes(modName)) result.mods.push(modName);
+		}
+		result.deepstack = deepstack;
+	}
+
 	for (const file of plan.modFiles ?? []) {
 		onStep?.(`mod ${file.name}`);
 		const isCursor = file.name === 'cursor';
@@ -2360,7 +2439,7 @@ export function applyPlan(plan, opts, {onStep, onPhase} = {}) {
 					version: VERSION,
 					scope: opts.scope,
 					installedAt: new Date().toISOString(),
-					packs: {magento2: Boolean(result.magento2), mods: (plan.modFiles ?? []).map(f => f.name)},
+					packs: {magento2: Boolean(result.magento2), deepstack: Boolean(result.deepstack), mods: (plan.modFiles ?? []).map(f => f.name)},
 					skills: result.skills,
 					agents: result.agents,
 					commands: result.commands,
@@ -2369,6 +2448,7 @@ export function applyPlan(plan, opts, {onStep, onPhase} = {}) {
 					mods: result.mods,
 					scripts: result.scripts,
 					magento2: result.magento2,
+					deepstack: result.deepstack,
 					config: result.config,
 					...(plan.cursor ? {cursor: plan.cursor.ownership} : {}),
 				},
@@ -2417,6 +2497,7 @@ async function install(opts, selection) {
 	ok(`proflow ${VERSION} installed in ${where}`);
 	info(`  commands   ${result.commands.length} · skills ${result.skills.length} · references ${result.references.length} · agents ${result.agents.length}`);
 	if (result.magento2) info(`  magento2   ${result.magento2.skills.length} skills · ${result.magento2.commands.length} commands · ${result.magento2.agents.length} agents`);
+	if (result.deepstack) info(`  deepstack  ${result.deepstack.skills.length} skills · ${result.deepstack.agents.length} agents${result.deepstack.docs.length ? ' · guide' : ''}`);
 	if (result.mods.length) info(`  mods       ${result.mods.join(', ')}`);
 	info(`\nNext: restart Command Code (or run /reload).`);
 }
@@ -2526,6 +2607,12 @@ async function uninstall(opts) {
 		removeEmptySettings(settingsFile, opts.dryRun);
 		removeRel(join('hooks', 'm2'));
 	}
+	const ds = manifest.deepstack;
+	if (ds) {
+		for (const name of ds.skills ?? []) removeRel(join('skills', name));
+		for (const name of ds.agents ?? []) removeRel(join('agents', `${name}.md`));
+		for (const name of ds.docs ?? []) removeRel(join('docs', name));
+	}
 	if (manifest.config) removeRel(manifest.config);
 	if (!opts.dryRun) {
 		const safeManifest = assertSafeDestinationPath(ccDir, MANIFEST, {allowSubdirs: false, label: MANIFEST});
@@ -2568,6 +2655,9 @@ function status(opts) {
 	info(`  mods       ${(manifest.mods ?? []).join(', ') || '(none)'}`);
 	if (manifest.magento2) {
 		info(`  magento2   ${manifest.magento2.skills?.length ?? 0} skills · ${manifest.magento2.commands?.length ?? 0} commands · ${manifest.magento2.agents?.length ?? 0} agents`);
+	}
+	if (manifest.deepstack) {
+		info(`  deepstack  ${manifest.deepstack.skills?.length ?? 0} skills · ${manifest.deepstack.agents?.length ?? 0} agents${manifest.deepstack.docs?.length ? ' · guide' : ''}`);
 	}
 	info(`  since      ${manifest.installedAt}`);
 }
@@ -2614,8 +2704,8 @@ async function wizard(opts) {
 	// The pre-selection comes from what this scope holds; flags, when given, win.
 	const observed = detectInstalled(ccDir, {scope: opts.scope});
 	const flagPacks =
-		opts.mods !== undefined || opts.magento2 !== undefined
-			? [...(opts.magento2 ? ['magento2'] : []), ...(opts.mods ?? [])]
+		opts.mods !== undefined || opts.magento2 !== undefined || opts.deepstack !== undefined
+			? [...(opts.magento2 ? ['magento2'] : []), ...(opts.deepstack ? ['deepstack'] : []), ...(opts.mods ?? [])]
 			: null;
 	p.intro(`proflow ${VERSION} — Command Code setup`);
 
@@ -2667,7 +2757,7 @@ async function wizard(opts) {
 			packs: ({results}) => {
 				const chosen = results.scope ?? opts.scope;
 				const seen = detectInstalled(scopeDir({...opts, scope: chosen}), {scope: chosen});
-				const found = flagPacks ?? [...(seen.packs.magento2 ? ['magento2'] : []), ...seen.packs.mods];
+				const found = flagPacks ?? [...(seen.packs.magento2 ? ['magento2'] : []), ...(seen.packs.deepstack ? ['deepstack'] : []), ...seen.packs.mods];
 				const initial = chosen === 'global' ? found : found.filter(v => !MODS[v]?.globalOnly);
 				return p.multiselect({
 					message: initial.length > 0 ? 'Optional packs (detected from this installation)' : 'Optional packs',
@@ -2675,6 +2765,7 @@ async function wizard(opts) {
 					required: false,
 					options: [
 						{value: 'magento2', label: 'Magento 2', hint: '36 skills · 18 commands · 2 personas · docs guard hook'},
+						{value: 'deepstack', label: 'Deepstack workflow', hint: 'pstack workflow — 35 skills · 24 principles · 22 playbooks · 2 agents · deep-mode mod'},
 						{value: 'codegraph', label: 'CodeGraph tools', hint: 'read-only explore/node/status — works in plan mode'},
 						...(chosen === 'global'
 							? [{value: 'cursor', label: 'Cursor provider', hint: 'native Cursor provider via local loopback proxy (global only)'}]
@@ -2688,7 +2779,11 @@ async function wizard(opts) {
 		{onCancel: cancel},
 	);
 
-	const selection = {magento2: answers.packs.includes('magento2'), mods: answers.packs.filter(v => v !== 'magento2')};
+	const selection = {
+		magento2: answers.packs.includes('magento2'),
+		deepstack: answers.packs.includes('deepstack'),
+		mods: answers.packs.filter(v => v !== 'magento2' && v !== 'deepstack'),
+	};
 
 	// Per-missing-CLI confirm: one question per selected pack whose CLI is absent.
 	const usableMods = [];
@@ -2727,14 +2822,15 @@ async function wizard(opts) {
 	if (removals.length > 0) p.log.info(`removing (deselected): ${removals.join(', ')}`);
 
 	const target = scopeLabel({...opts, scope: answers.scope}, plan.ccDir);
+	const selectedMods = [selection.deepstack ? 'deepstack' : null, ...selection.mods].filter(Boolean);
 	p.note(
 		[
 			`scope     ${answers.scope} → ${target}`,
 			`commands  ${readdirSync(plan.steps[0].src).length} (native)`,
 			`skills    ${readdirSync(plan.steps[1].src).length} native skills`,
 			`references ${readdirSync(plan.steps[2].src).length} · agents ${readdirSync(plan.steps[3].src).length}`,
-			`packs     ${[selection.magento2 ? 'magento2' : null, ...selection.mods].filter(Boolean).join(', ') || 'core only'}`,
-			`mods      proflow harness${selection.mods.length ? ` + ${selection.mods.join(', ')}` : ''}`,
+			`packs     ${[selection.magento2 ? 'magento2' : null, selection.deepstack ? 'deepstack' : null, ...selection.mods].filter(Boolean).join(', ') || 'core only'}`,
+			`mods      proflow harness${selectedMods.length ? ` + ${selectedMods.join(', ')}` : ''}`,
 		].join('\n'),
 		'Plan',
 	);
@@ -2782,7 +2878,7 @@ async function main(argv) {
 				fail('not a TTY — re-run with --yes (or pass flags) so nothing is installed by surprise');
 			} else {
 				const observed = detectInstalled(scopeDir(opts), {scope: opts.scope}).packs;
-				await install(opts, {magento2: opts.magento2 ?? observed.magento2, mods: opts.mods ?? observed.mods});
+				await install(opts, {magento2: opts.magento2 ?? observed.magento2, deepstack: opts.deepstack ?? observed.deepstack, mods: opts.mods ?? observed.mods});
 			}
 		} else {
 			await wizard(opts);

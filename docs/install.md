@@ -4,8 +4,8 @@
 npx @nntoan/proflow install
 ```
 
-The installer provisions the agent-skills pack — and, optionally, the Magento 2 pack and the tool mods —
-into a Command Code **scope**.
+The installer provisions the agent-skills pack — and, optionally, the Magento 2 pack, the Deepstack
+workflow pack, and the tool mods — into a Command Code **scope**.
 
 ## Scopes
 
@@ -41,7 +41,8 @@ On a TTY the installer walks you through it:
 
 1. an **action menu** when proflow is already installed there — *Reconfigure*, *Status*, *Uninstall*;
 2. **scope** — project or global;
-3. **optional packs** — Magento 2, CodeGraph tools, Cursor provider, GitHub tools, Orca tools;
+3. **optional packs** — Magento 2, Deepstack workflow, CodeGraph tools, Cursor provider, GitHub tools,
+   Orca tools;
 4. a **confirm per missing CLI** — anything a selected pack needs (`gh`, `orca`, `codegraph`), with a
    spinner while it installs via the platform manager (`brew`, `apt-get`, `winget`, or `npm -g`);
 5. a **plan summary** — scope, counts, packs, target paths;
@@ -60,6 +61,7 @@ never trigger a surprise install.
 | `--force`, `-f` | overwrite files proflow did not install (never overrides foreign `provider.cursor` ownership) |
 | `--dry-run` | print the plan, the resolved payload root and target scope, then write nothing |
 | `--magento2` / `--no-magento2` | add or omit the Magento 2 pack |
+| `--deepstack` / `--no-deepstack` | add or omit the Deepstack workflow pack |
 | `--mod codegraph,cursor,gh,orca` | add the optional tool mods. `cursor` requires global scope |
 | `-h`, `--help` / `-v`, `--version` | help / version |
 
@@ -68,6 +70,8 @@ npx @nntoan/proflow install --yes                    # no prompts (core only)
 npx @nntoan/proflow install --global                 # all projects
 npx @nntoan/proflow install --global --mod cursor    # Cursor provider (global only)
 npx @nntoan/proflow install --magento2 --mod gh,orca
+npx @nntoan/proflow install --deepstack              # Deepstack workflow pack
+npx @nntoan/proflow install --magento2 --deepstack --mod gh,orca
 npx @nntoan/proflow install --dry-run                # show the plan, write nothing
 npx @nntoan/proflow uninstall                        # remove only what proflow wrote
 npx @nntoan/proflow status                           # what is installed in this scope
@@ -83,6 +87,7 @@ fails the install. If you decline a CLI install, only that pack is dropped — t
 - `--mod codegraph` needs `codegraph` (`npm i -g @colbymchenry/codegraph`)
 - `--mod cursor` has no external CLI requirement
 - `--magento2` has no CLI requirement
+- `--deepstack` has no CLI requirement
 
 ## Cursor provider
 
@@ -131,6 +136,24 @@ proflow uninstall --global
 Both paths stop the local proxy, remove the Cursor files and the owned `provider.cursor` entry, and
 preserve unrelated entries (and any foreign `provider.cursor`) in `~/.commandcode/providers.json`.
 
+## Deepstack workflow
+
+Install the full pstack-derived workflow pack into project or global scope:
+
+```bash
+proflow install --deepstack
+proflow install --global --deepstack
+```
+
+It installs **59 skills** (35 workflow skills and 24 principles, including `/deep-mode`'s 22
+playbooks), 2 agents (`deep-agent`, `comment-sicko`), the `deepstack.ts` mod, and the guide under
+`.commandcode/docs/deepstack/`. Start with `/deep-setup`, pin the mode with `/deep-mode`, and leave it
+with `/deep-mode off`. No external CLI is required to install or use the pack.
+
+Deselect **Deepstack workflow** in the wizard or re-run with `--no-deepstack` to remove it while
+keeping the rest of proflow. `proflow uninstall` removes all owned Deepstack files with everything
+else.
+
 ## Working inside the proflow repository
 
 `npx @nntoan/proflow` cannot start there: npm resolves the local package and finds no local `.bin`
@@ -155,8 +178,8 @@ actually installed there — detected from the files on disk, not from a record
 file — so a re-run is "change something", not "start over". Options you clear are
 removed from that scope; the core payload is always refreshed, and your
 `proflow.jsonc` is never touched. Flags win over the detected state: `--mod gh`
-keeps only gh, `--no-magento2` clears the pack, and `--yes` with no flags keeps
-everything as it is.
+keeps only gh, `--no-magento2` clears the Magento 2 pack, `--no-deepstack` clears the Deepstack
+workflow pack, and `--yes` with no flags keeps everything as it is.
 
 ## The holiday calendar
 

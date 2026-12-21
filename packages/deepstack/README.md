@@ -8,6 +8,16 @@ zero dependency on proflow. It carries pstack 0.15.51's full concept: one sticky
 
 ## Install
 
+Through the proflow installer (interactive wizard or flags):
+
+```bash
+npx @nntoan/proflow install                # choose "Deepstack workflow" in the wizard
+npx @nntoan/proflow install --deepstack    # project scope
+npx @nntoan/proflow install --global --deepstack
+```
+
+Or install the package directly as a Command Code mod:
+
 ```bash
 cmd mods add ./packages/deepstack          # project scope (trust-gated)
 cmd mods add -g ./packages/deepstack       # user scope (recommended for a personal mode)
@@ -15,6 +25,9 @@ cmd mods list                # expect: deepstack · <scope> · source
 
 # reload the session or start a new one
 ```
+
+The proflow installer copies the skills, agents, guide, and mod into `.commandcode/`; the flags and
+wizard description are documented in [docs/install.md](../../docs/install.md).
 
 - **Project scope** loads only in a trusted workspace (the host's trust prompt gates project mods).
 - **User scope** (`-g`) applies across workspaces and is the recommended personal setup.
@@ -96,5 +109,5 @@ npm pack --dry-run
 ```
 
 The package lives at `packages/deepstack/` in the root proflow `packages/*` workspace, shares the root
-version (`0.1.22`) and release process, and has no dependency on proflow or other workspace
+version (`0.1.23`) and release process, and has no dependency on proflow or other workspace
 packages. See [docs/guide/](docs/guide/) for setup, playbooks, principles, and pitfalls.

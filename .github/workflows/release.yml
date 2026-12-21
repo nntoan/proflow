@@ -98,9 +98,9 @@ jobs:
         run: |
           set -euo pipefail
           # Dependencies first, then the dependent installer last: @nntoan/proflow depends
-          # on six of the packages, so it is published LAST — otherwise someone could
+          # on seven of the packages, so it is published LAST — otherwise someone could
           # install the installer before the payloads it copies exist on the registry.
-          # Independent packages (cmd-profiles, deepstack) publish before it.
+          # Only cmd-profiles is independent and publishes before it.
           dirs="$(ls -d packages/* | sort | grep -v '^packages/cli$') packages/cli"
           for dir in $dirs; do
             [ -f "$dir/package.json" ] || continue
