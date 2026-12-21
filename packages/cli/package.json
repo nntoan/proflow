@@ -1,6 +1,6 @@
 {
   "name": "@nntoan/proflow",
-  "version": "0.1.23",
+  "version": "0.1.24",
   "description": "Installer for proflow — provisions the Command Code agent-skills pack (commands, skills, references, personas), optional packs (Magento 2, Deepstack), and the optional tool mods, interactively or with flags.",
   "license": "MIT",
   "type": "module",
@@ -26,13 +26,13 @@
   ],
   "dependencies": {
     "@clack/prompts": "^1.8.1",
-    "@ultra-cmd/deepstack": "0.1.23",
-    "@ultra-cmd/magento2": "0.1.23",
-    "@ultra-cmd/mod-codegraph": "0.1.23",
-    "@ultra-cmd/mod-cursor": "0.1.23",
-    "@ultra-cmd/mod-gh": "0.1.23",
-    "@ultra-cmd/mod-orca": "0.1.23",
-    "@ultra-cmd/proflow": "0.1.23"
+    "@ultra-cmd/deepstack": "0.1.24",
+    "@ultra-cmd/magento2": "0.1.24",
+    "@ultra-cmd/mod-codegraph": "0.1.24",
+    "@ultra-cmd/mod-cursor": "0.1.24",
+    "@ultra-cmd/mod-gh": "0.1.24",
+    "@ultra-cmd/mod-orca": "0.1.24",
+    "@ultra-cmd/proflow": "0.1.24"
   },
   "engines": {
     "node": ">=22.13"
