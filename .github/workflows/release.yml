@@ -97,9 +97,9 @@ jobs:
       - name: Publish every workspace package that is not on npm yet
         run: |
           set -euo pipefail
-          # Dependants first: @nntoan/proflow depends on the other five, so it is
-          # published LAST — otherwise someone could install the installer before
-          # the payloads it copies exist on the registry.
+          # Dependencies first, then the dependent installer last: @nntoan/proflow depends
+          # on the six payload packages, so it is published LAST — otherwise someone could
+          # install the installer before the payloads it copies exist on the registry.
           dirs="$(ls -d packages/* | sort | grep -v '^packages/cli$') packages/cli"
           for dir in $dirs; do
             [ -f "$dir/package.json" ] || continue

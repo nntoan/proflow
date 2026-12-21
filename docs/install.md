@@ -32,7 +32,8 @@ the target from the git root, so running it from a subdirectory still installs i
 | `.commandcode/proflow.manifest.json` | what was written, so uninstall removes exactly that |
 
 Files proflow did not install are never overwritten — a foreign skill of the same name is skipped with a
-warning (`--force` overrides).
+warning (`--force` overrides, except for a foreign `provider.cursor` entry in `providers.json`, whose
+ownership is never overridden).
 
 ## Interactive run
 
@@ -40,7 +41,7 @@ On a TTY the installer walks you through it:
 
 1. an **action menu** when proflow is already installed there — *Reconfigure*, *Status*, *Uninstall*;
 2. **scope** — project or global;
-3. **optional packs** — Magento 2, CodeGraph tools, GitHub tools, Orca tools;
+3. **optional packs** — Magento 2, CodeGraph tools, Cursor provider, GitHub tools, Orca tools;
 4. a **confirm per missing CLI** — anything a selected pack needs (`gh`, `orca`, `codegraph`), with a
    spinner while it installs via the platform manager (`brew`, `apt-get`, `winget`, or `npm -g`);
 5. a **plan summary** — scope, counts, packs, target paths;
@@ -56,15 +57,16 @@ never trigger a surprise install.
 | `--global`, `-g` | target `~/.commandcode` instead of this project |
 | `--project <dir>` | target a specific project directory |
 | `--yes`, `-y` | no prompts; take the defaults. Required when stdin is not a TTY |
-| `--force`, `-f` | overwrite files proflow did not install |
+| `--force`, `-f` | overwrite files proflow did not install (never overrides foreign `provider.cursor` ownership) |
 | `--dry-run` | print the plan, the resolved payload root and target scope, then write nothing |
 | `--magento2` / `--no-magento2` | add or omit the Magento 2 pack |
-| `--mod codegraph,gh,orca` | add the optional tool mods |
+| `--mod codegraph,cursor,gh,orca` | add the optional tool mods. `cursor` requires global scope |
 | `-h`, `--help` / `-v`, `--version` | help / version |
 
 ```bash
 npx @nntoan/proflow install --yes                    # no prompts (core only)
 npx @nntoan/proflow install --global                 # all projects
+npx @nntoan/proflow install --global --mod cursor    # Cursor provider (global only)
 npx @nntoan/proflow install --magento2 --mod gh,orca
 npx @nntoan/proflow install --dry-run                # show the plan, write nothing
 npx @nntoan/proflow uninstall                        # remove only what proflow wrote
@@ -79,7 +81,55 @@ fails the install. If you decline a CLI install, only that pack is dropped — t
 - `--mod gh` needs `gh` (and `gh auth login`)
 - `--mod orca` needs the Orca CLI on `PATH`
 - `--mod codegraph` needs `codegraph` (`npm i -g @colbymchenry/codegraph`)
+- `--mod cursor` has no external CLI requirement
 - `--magento2` has no CLI requirement
+
+## Cursor provider
+
+Install the Cursor provider in global scope:
+
+```bash
+proflow install --global --mod cursor
+```
+
+`--mod cursor` rejects project scope, including `--project <dir>`, before it writes any files.
+
+Use the management commands after you restart Command Code or run `/reload`:
+
+| Command | Action |
+| --- | --- |
+| `/cursor login` | authenticate with browser sign-in, a Cursor dashboard API key, or an explicit local credential import |
+| `/cursor logout` | clear the Cursor account credentials and model catalog |
+| `/cursor models` | refresh the account's available models and reasoning efforts |
+| `/cursor status` | show authentication, catalog, and local proxy status |
+
+Cursor models use Command Code's native `/model`, `--model`, `--list-models`, `/connect`, `/effort`,
+and `--resume` controls.
+
+The provider connects directly to `api2.cursor.sh` over HTTP/2. It does not install or call an external
+Cursor CLI. The connection fails if an HTTPS proxy or corporate interceptor strips HTTP/2 ALPN
+negotiation.
+
+The pack stores its state under `~/.commandcode/`. `cursor-proxy.json`, `cursor-proxy.lock`,
+`cursor-auth.json`, `cursor-models.json`, `cursor-context-limits.json`, and
+`cursor-conversations.json` use owner-only `0600` permissions.
+
+Remove only the Cursor pack (while keeping the rest of your global proflow install) by re-running
+global install without `--mod cursor`, or by deselecting **Cursor provider** in the interactive wizard:
+
+```bash
+proflow install --global --yes --mod ""
+```
+
+To remove the entire global proflow installation (including the core pack, all optional packs, and the
+Cursor pack):
+
+```bash
+proflow uninstall --global
+```
+
+Both paths stop the local proxy, remove the Cursor files and the owned `provider.cursor` entry, and
+preserve unrelated entries (and any foreign `provider.cursor`) in `~/.commandcode/providers.json`.
 
 ## Working inside the proflow repository
 

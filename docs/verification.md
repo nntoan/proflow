@@ -7,7 +7,7 @@ npm install
 npm test
 ```
 
-Five suites, all runnable without Command Code:
+The repository and package suites run without Command Code:
 
 | Suite | Covers |
 | --- | --- |
@@ -16,6 +16,7 @@ Five suites, all runnable without Command Code:
 | `test/install.mjs` | the installer: native layout, idempotency, collision protection, the magento pack + hook, uninstall, non-TTY refusal |
 | `test/vendor.mjs` | patch drift, the command renames and the no-preamble rule, the magento `docs/` retarget, `m2-docs` survival |
 | `test/toolmods.mjs` | mod-codegraph / mod-gh / mod-orca: the read gates, and that a selected mod installs and uninstalls |
+| `packages/mod-cursor/test/*.mjs` | the Cursor pack: protocol codec, authentication, model catalog, direct HTTP/2 transport, tool bridging, session history, usage, and the companion mod |
 
 `npm run sync` / `npm run sync:magento2` re-vendor upstream; both must leave the tree unchanged
 (CI runs this weekly in `.github/workflows/sync-drift.yml`).

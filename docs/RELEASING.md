@@ -1,6 +1,6 @@
 # Releasing proflow
 
-The workspace publishes **seven packages** from one tag. Releases run over **npm trusted publishing
+The workspace publishes **eight packages** from one tag. Releases run over **npm trusted publishing
 (OIDC)** — there is no `NPM_TOKEN` in this repository, and no long-lived secret in CI at all.
 
 | Package | Contents | State |
@@ -9,11 +9,12 @@ The workspace publishes **seven packages** from one tag. Releases run over **npm
 | `@ultra-cmd/proflow` | commands · skills · references · agents · docs · the harness mod | **new scope — first release needs Part A** |
 | `@ultra-cmd/magento2` | the optional Magento 2 pack | new scope |
 | `@ultra-cmd/mod-codegraph` | read-only CodeGraph tools | new scope |
+| `@ultra-cmd/mod-cursor` | the optional global Cursor provider (`packages/mod-cursor`) | new scope |
 | `@ultra-cmd/mod-gh` | the `gh` tools | new scope |
 | `@ultra-cmd/mod-orca` | the `orca` tools | new scope |
 | `@ultra-cmd/cmd-profiles` | the `cmd-profiles` launcher for running several Command Code identities on one machine | new scope |
 
-`@nntoan/proflow` **depends on** five of the `@ultra-cmd/*` packages (not `cmd-profiles`, which is
+`@nntoan/proflow` **depends on** six of the `@ultra-cmd/*` packages (not `cmd-profiles`, which is
 installed separately), so publishing order matters: the installer goes last, or a consumer can resolve it
 before the payloads it copies exist. The workflow handles this; do the same when publishing by hand.
 
@@ -43,14 +44,15 @@ The version in the manifests is the one you are releasing. Payloads first, insta
 
 ```bash
 npm install                                        # link the workspaces
-npm test                                           # all seven packages must be green
+npm test                                           # all suites must be green
 npm publish --access public --workspace @ultra-cmd/proflow
 npm publish --access public --workspace @ultra-cmd/magento2
 npm publish --access public --workspace @ultra-cmd/mod-codegraph
+npm publish --access public --workspace @ultra-cmd/mod-cursor
 npm publish --access public --workspace @ultra-cmd/mod-gh
 npm publish --access public --workspace @ultra-cmd/mod-orca
 npm publish --access public --workspace @ultra-cmd/cmd-profiles   # independent: no one depends on it
-npm publish --access public --workspace @nntoan/proflow   # last: it depends on the five payloads above
+npm publish --access public --workspace @nntoan/proflow   # last: it depends on the six payloads above
 ```
 
 Notes:
@@ -64,7 +66,7 @@ Notes:
 
 ### A3. Configure a trusted publisher for every package
 
-For **each** of the six packages: npmjs.com → the package → **Settings** → **Trusted publishing** →
+For **each** of the eight packages: npmjs.com → the package → **Settings** → **Trusted publishing** →
 GitHub Actions, then:
 
 | Field | Value |
@@ -107,11 +109,11 @@ publishers keep working. Then revoke any automation tokens you no longer need.
 
 ```bash
 npm install
-npm test                                # five suites
+npm test                                # all suites
 npm pack --dry-run --workspaces         # every package must carry what it loads at runtime
 ```
 
-Check the version in the root `package.json`, the six package manifests, and
+Check the version in the root `package.json`, the eight package manifests, and
 `packages/proflow/VENDOR.json` (re-run `npm run sync` if upstream moved — review that diff).
 
 ### B2. Bump and tag
@@ -129,7 +131,7 @@ The tag must match the **root** version — the workflow fails otherwise.
 --workspaces` makes a commit containing only the *root* `package.json` and leaves
 every workspace manifest dirty. The tag would then point at a commit where
 `packages/*/package.json` still say the old version, and the workflow would
-publish nothing. `--no-git-tag-version` plus `git add -A` puts all seven manifests
+publish nothing. `--no-git-tag-version` plus `git add -A` puts all eight manifests
 and the lockfile in one commit.
 
 **Why `-a -m` on the tag.** `git push --follow-tags` pushes the branch **and any
@@ -207,7 +209,7 @@ an attestation cannot be produced instead of publishing silently unsigned.
 - **`ENEEDAUTH` / "Unable to authenticate":** the workflow filename does not match what you configured,
   `id-token: write` is missing, the runner is not GitHub-hosted, or *Allow npm publish* was never
   ticked.
-- **`repository.url` must match the GitHub repository** exactly, or the publish is rejected. All six
+- **`repository.url` must match the GitHub repository** exactly, or the publish is rejected. All eight
   packages point at `git+https://github.com/nntoan/proflow.git`.
 - **No token means no private reads.** The "already published → skip" check is a public,
   unauthenticated `npm view`, which works for our packages. If a private dependency is ever added, that

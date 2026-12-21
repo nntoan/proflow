@@ -69,6 +69,7 @@ Skills stay out of context until they are needed, each carrying its own verifica
 |------|------|
 | `--magento2` | 36 namespaced `m2-*` skills, 18 commands, `m2-reviewer`/`m2-explorer`, and a docs-path guard hook |
 | `--mod codegraph` | `codegraph_explore` / `node` / `status` — read-only, and they work in **plan mode** |
+| `--global --mod cursor` | Cursor models through native Command Code model controls, with `/cursor` account and catalog management |
 | `--mod gh` | all of `gh`: `gh_read` (no prompt) + `gh_run` (permission-gated) |
 | `--mod orca` | all of `orca`: `orca_read` + `orca_run` |
 
