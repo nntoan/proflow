@@ -1,6 +1,6 @@
 # Releasing proflow
 
-The workspace publishes **eight packages** from one tag. Releases run over **npm trusted publishing
+The workspace publishes **nine packages** from one tag. Releases run over **npm trusted publishing
 (OIDC)** — there is no `NPM_TOKEN` in this repository, and no long-lived secret in CI at all.
 
 | Package | Contents | State |
@@ -13,9 +13,10 @@ The workspace publishes **eight packages** from one tag. Releases run over **npm
 | `@ultra-cmd/mod-gh` | the `gh` tools | new scope |
 | `@ultra-cmd/mod-orca` | the `orca` tools | new scope |
 | `@ultra-cmd/cmd-profiles` | the `cmd-profiles` launcher for running several Command Code identities on one machine | new scope |
+| `@ultra-cmd/deepstack` | pstack's full engineering workflow — the `deep-mode` router, 35 skills, 24 principles, 22 playbooks, agents, and guide | new scope |
 
-`@nntoan/proflow` **depends on** six of the `@ultra-cmd/*` packages (not `cmd-profiles`, which is
-installed separately), so publishing order matters: the installer goes last, or a consumer can resolve it
+`@nntoan/proflow` **depends on** six of the `@ultra-cmd/*` packages (not `cmd-profiles` or
+`deepstack`, which are installed separately), so publishing order matters: the installer goes last, or a consumer can resolve it
 before the payloads it copies exist. The workflow handles this; do the same when publishing by hand.
 
 ---
@@ -52,6 +53,7 @@ npm publish --access public --workspace @ultra-cmd/mod-cursor
 npm publish --access public --workspace @ultra-cmd/mod-gh
 npm publish --access public --workspace @ultra-cmd/mod-orca
 npm publish --access public --workspace @ultra-cmd/cmd-profiles   # independent: no one depends on it
+npm publish --access public --workspace @ultra-cmd/deepstack      # independent: no one depends on it
 npm publish --access public --workspace @nntoan/proflow   # last: it depends on the six payloads above
 ```
 
@@ -66,7 +68,7 @@ Notes:
 
 ### A3. Configure a trusted publisher for every package
 
-For **each** of the eight packages: npmjs.com → the package → **Settings** → **Trusted publishing** →
+For **each** of the nine packages: npmjs.com → the package → **Settings** → **Trusted publishing** →
 GitHub Actions, then:
 
 | Field | Value |
@@ -113,7 +115,7 @@ npm test                                # all suites
 npm pack --dry-run --workspaces         # every package must carry what it loads at runtime
 ```
 
-Check the version in the root `package.json`, the eight package manifests, and
+Check the version in the root `package.json`, the nine package manifests, and
 `packages/proflow/VENDOR.json` (re-run `npm run sync` if upstream moved — review that diff).
 
 ### B2. Bump and tag
@@ -131,7 +133,7 @@ The tag must match the **root** version — the workflow fails otherwise.
 --workspaces` makes a commit containing only the *root* `package.json` and leaves
 every workspace manifest dirty. The tag would then point at a commit where
 `packages/*/package.json` still say the old version, and the workflow would
-publish nothing. `--no-git-tag-version` plus `git add -A` puts all eight manifests
+publish nothing. `--no-git-tag-version` plus `git add -A` puts all nine manifests
 and the lockfile in one commit.
 
 **Why `-a -m` on the tag.** `git push --follow-tags` pushes the branch **and any
@@ -209,7 +211,7 @@ an attestation cannot be produced instead of publishing silently unsigned.
 - **`ENEEDAUTH` / "Unable to authenticate":** the workflow filename does not match what you configured,
   `id-token: write` is missing, the runner is not GitHub-hosted, or *Allow npm publish* was never
   ticked.
-- **`repository.url` must match the GitHub repository** exactly, or the publish is rejected. All eight
+- **`repository.url` must match the GitHub repository** exactly, or the publish is rejected. All nine
   packages point at `git+https://github.com/nntoan/proflow.git`.
 - **No token means no private reads.** The "already published → skip" check is a public,
   unauthenticated `npm view`, which works for our packages. If a private dependency is ever added, that
