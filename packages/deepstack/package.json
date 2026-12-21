@@ -1,0 +1,41 @@
+{
+  "name": "@ultra-cmd/deepstack",
+  "version": "0.1.22",
+  "description": "pstack's full concept, native to Command Code",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nntoan/proflow.git",
+    "directory": "packages/deepstack"
+  },
+  "homepage": "https://github.com/nntoan/proflow#readme",
+  "bugs": {
+    "url": "https://github.com/nntoan/proflow/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": ["cmd-mod", "cmd-mod-tool", "cmd-mod-hook", "cmd-mod-flag", "agent-skills"],
+  "commandcode": {
+    "mods": ["./mods/deepstack.ts"],
+    "skills": ["./skills"]
+  },
+  "files": [
+    "mods",
+    "skills",
+    "agents",
+    "docs/guide",
+    "scripts",
+    "README.md",
+    "LICENSE",
+    "LICENSE.pstack",
+    "ATTRIBUTION.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "audit": "node scripts/audit.mjs"
+  },
+  "engines": {
+    "node": ">=22.13"
+  }
+}

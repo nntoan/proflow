@@ -1,0 +1,12 @@
+### Worktree and simulator cleanup
+
+1. Snapshot and audit. Record `df -h /`, then list worktrees with `git worktree list --porcelain` and inspect each path: size, age, merge state, uncommitted work, PR state, and whether an active session touched it. Note any worktree path from `~/.commandcode/worktrees/<repo>/<name>` explicitly, since it lives outside the repo. Classify each worktree and suggest a bucket.
+2. The bucket is advice, not permission. Active sessions and pinned work are the real artifact (principle-prove-it-works). Cross-check every candidate against active session ownership before trusting a `safe` classification.
+3. Verify usage before deleting. For every worktree you doubt, fan subagents out to inspect its session notes/transcripts and report whether it is in use and which branches or directories it touches (principle-guard-the-context-window). Treat worktrees created for arena and repro attempts as in use while their owning session is active. Pick each subagent's reasoning level for the job, per the Subagents section.
+4. Pause on irreversible loss. `wip:N` is N tracked uncommitted edits. Show the diff and get a decision first, since removing a clean worktree is recoverable from its branch but uncommitted work is gone. `scratch:N` is untracked throwaway, safe to drop, but name the files. Per Autonomy, clean and merged and not-in-use proceeds. `wip` and in-use pause.
+5. Prune the confirmed set. Per path, `git worktree remove --force <path>`. If the dir survives on ignored build artifacts, `rm -rf` it, then `git worktree prune`. Branch refs survive, so no commits are lost. Confirm with `df -h /` and re-list.
+6. Simulators and other reclaimers. Simulators are usually the next-biggest win. `xcrun simctl --set testing delete all` (XCTestDevices clones), `xcrun simctl delete unavailable`, and `xcrun simctl runtime list` then `runtime delete <id>` for old runtimes. More when needed: Xcode `DerivedData` and `iOS DeviceSupport`, `~/Library/Application Support/Command Code` (`state.vscdb.backup`, and `snapshots/roots/<root>` where a `<root>` named for a folder you opened as a workspace balloons), package caches (pnpm, uv, brew, yarn). Clear only caches the user has not said to keep.
+
+This is the one playbook that deletes user state with no code review to catch a slip, so the gates above are the review.
+
+**Reply:** `df -h /` before and after with space reclaimed, the worktrees pruned, and a one-line reason for each held back (in-use by which chat, or uncommitted work).

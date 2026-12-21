@@ -1,0 +1,5 @@
+{
+  "name": "@ultra-cmd/statechart",
+  "private": true,
+  "type": "module"
+}
