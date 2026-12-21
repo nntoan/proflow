@@ -10,11 +10,11 @@
 // Run: node test/toolmods.mjs
 
 import assert from 'node:assert/strict';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
 import {stripTypeScriptTypes} from 'node:module';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import {spawnSync} from 'node:child_process';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -129,6 +129,211 @@ check('the installer ships a selected mod and uninstall removes it', () => {
 	assert.equal(uninstall.status, 0, uninstall.stderr);
 	assert.ok(!existsSync(join(cc, 'mods')), 'uninstall must remove the mods directory');
 	rmSync(proj, {recursive: true, force: true});
+});
+
+check('mod-cursor survives stripTypeScriptTypes, registers /cursor without addProvider or non-node imports, and ships daemon files', async () => {
+	const modPath = join(ROOT, 'packages', 'mod-cursor', 'mods', 'cursor.ts');
+	assert.ok(existsSync(modPath), 'packages/mod-cursor/mods/cursor.ts must exist');
+	const source = readFileSync(modPath, 'utf8');
+
+	const importSpecifiers = [];
+	for (const match of source.matchAll(/\b(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/g)) {
+		importSpecifiers.push(match[1]);
+	}
+	for (const match of source.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+		importSpecifiers.push(match[1]);
+	}
+	for (const spec of importSpecifiers) {
+		assert.ok(spec.startsWith('node:'), `cursor.ts must not import non-node specifier: ${spec}`);
+	}
+	assert.doesNotMatch(source, /\baddProvider\b/, 'cursor.ts must never reference or call addProvider');
+
+	const stripped = stripTypeScriptTypes(source, {mode: 'strip'});
+	const url = 'data:text/javascript;base64,' + Buffer.from(stripped).toString('base64');
+	const loaded = await import(url);
+	assert.equal(typeof loaded.default, 'function', 'cursor.ts must default-export a factory function');
+
+	const commands = new Map();
+	let addProviderCalled = false;
+	const mockCmd = {
+		addCommand(command) {
+			commands.set(command.name, command);
+			return {dispose() {}};
+		},
+		addProvider() {
+			addProviderCalled = true;
+			throw new Error('cursor mod must never call addProvider');
+		},
+		hooks() {
+			return {dispose() {}};
+		},
+		on() {
+			return {dispose() {}};
+		},
+		ui: {
+			async select() { return undefined; },
+			async input() { return undefined; },
+			async confirm() { return false; },
+			notify() {},
+			setStatus() { return {dispose() {}}; },
+		},
+	};
+	loaded.default(mockCmd);
+
+	assert.equal(addProviderCalled, false, 'cursor mod must never call addProvider');
+	assert.deepEqual([...commands.keys()], ['cursor'], 'cursor mod must register only /cursor');
+
+	const usageResult = await commands.get('cursor').handler({});
+	assert.match(usageResult?.message ?? '', /\/cursor login/);
+	assert.match(usageResult?.message ?? '', /\/cursor logout/);
+	assert.match(usageResult?.message ?? '', /\/cursor models/);
+	assert.match(usageResult?.message ?? '', /\/cursor status/);
+
+	const expectedPackEntries = [
+		'LICENSE',
+		'mods/cursor.ts',
+		'package.json',
+		'scripts/cursor-proxy.mjs',
+		'scripts/cursor-proxy/auth.mjs',
+		'scripts/cursor-proxy/catalog.mjs',
+		'scripts/cursor-proxy/cli.mjs',
+		'scripts/cursor-proxy/connect.mjs',
+		'scripts/cursor-proxy/history.mjs',
+		'scripts/cursor-proxy/kv-store.mjs',
+		'scripts/cursor-proxy/proto.mjs',
+		'scripts/cursor-proxy/providers-json.mjs',
+		'scripts/cursor-proxy/rotation.mjs',
+		'scripts/cursor-proxy/server.mjs',
+		'scripts/cursor-proxy/state.mjs',
+		'scripts/cursor-proxy/tool-bridge.mjs',
+		'scripts/cursor-proxy/usage.mjs',
+	].sort();
+	for (const rel of expectedPackEntries) {
+		assert.ok(existsSync(join(ROOT, 'packages', 'mod-cursor', rel)), `packages/mod-cursor/${rel} must exist`);
+	}
+	const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+	const packRes = spawnSync(npmBin, ['pack', '--dry-run', '--json', '-w', 'packages/mod-cursor'], {
+		cwd: ROOT,
+		encoding: 'utf8',
+	});
+	assert.equal(packRes.status, 0, `npm pack --dry-run --json failed: ${packRes.stderr || packRes.stdout}`);
+	const packJson = JSON.parse(packRes.stdout);
+	assert.equal(packJson.length, 1, 'npm pack --json must return one package entry for mod-cursor');
+	const actualPackEntries = packJson[0].files.map(f => f.path).sort();
+	assert.equal(packJson[0].entryCount, 17, 'mod-cursor tarball must contain exactly 17 entries');
+	assert.deepEqual(actualPackEntries, expectedPackEntries, 'mod-cursor packed entries must match canonical 17 files');
+});
+
+check('R049: real installed command-code CLI lists cursor/claude-sonnet-4-6 and jiti evaluates installed cursor.ts cleanly', async () => {
+	const locator = process.platform === 'win32' ? 'where' : 'which';
+	const whichRes = spawnSync(locator, ['command-code'], {encoding: 'utf8'});
+	const versionRes = spawnSync('command-code', ['--version'], {encoding: 'utf8'});
+	if (whichRes.status !== 0 || versionRes.status !== 0) {
+		return;
+	}
+
+	const ccBinPath = whichRes.stdout.split(/\r?\n/).map(s => s.trim()).find(Boolean);
+	const home = mkdtempSync(join(tmpdir(), 'proflow-r049-cc-'));
+	const installer = join(ROOT, 'packages', 'cli', 'scripts', 'install.mjs');
+	const env = {
+		...process.env,
+		HOME: home,
+		USERPROFILE: home,
+		PROFLOW_HOLIDAYS: 'off',
+		NO_UPDATE_NOTIFIER: '1',
+	};
+
+	try {
+		const installRes = spawnSync(
+			process.execPath,
+			[installer, 'install', '--global', '--yes', '--mod', 'cursor', '--no-holidays'],
+			{encoding: 'utf8', env},
+		);
+		assert.equal(installRes.status, 0, `global cursor install failed: ${installRes.stderr || installRes.stdout}`);
+
+		const providersPath = join(home, '.commandcode', 'providers.json');
+		assert.ok(existsSync(providersPath), 'providers.json must exist after global cursor install');
+		const providers = JSON.parse(readFileSync(providersPath, 'utf8'));
+		assert.ok(providers?.provider?.cursor, 'provider.cursor must exist in providers.json');
+		providers.provider.cursor.models = {
+			...(providers.provider.cursor.models ?? {}),
+			'claude-sonnet-4-6': {
+				name: 'Claude Sonnet 4.6',
+				contextWindow: 200000,
+				reasoningEfforts: ['low', 'high'],
+			},
+		};
+		writeFileSync(providersPath, `${JSON.stringify(providers, null, 2)}\n`, 'utf8');
+
+		const listRes = spawnSync('command-code', ['--list-models'], {encoding: 'utf8', env});
+		assert.equal(listRes.status, 0, `command-code --list-models failed: ${listRes.stderr || listRes.stdout}`);
+		assert.match(
+			listRes.stdout,
+			/\bcursor\/claude-sonnet-4-6\b/,
+			`command-code --list-models must list cursor/claude-sonnet-4-6; got:\n${listRes.stdout}`,
+		);
+
+		let jitiEntry = null;
+		if (ccBinPath) {
+			let dir = dirname(realpathSync(ccBinPath));
+			for (let depth = 0; depth < 5; depth++) {
+				const candidate = join(dir, 'node_modules', 'jiti', 'lib', 'jiti.mjs');
+				if (existsSync(candidate)) {
+					jitiEntry = candidate;
+					break;
+				}
+				const parent = dirname(dir);
+				if (parent === dir) break;
+				dir = parent;
+			}
+		}
+
+		if (jitiEntry) {
+			const {createJiti} = await import(pathToFileURL(jitiEntry).href);
+			assert.equal(typeof createJiti, 'function', 'command-code jiti must export createJiti');
+			const jiti = createJiti(import.meta.url, {fsCache: false, moduleCache: false});
+			const installedModPath = join(home, '.commandcode', 'mods', 'cursor.ts');
+			assert.ok(existsSync(installedModPath), 'installed cursor.ts must exist');
+			const loaded = await jiti.import(installedModPath);
+			const factory = typeof loaded?.default === 'function' ? loaded.default : loaded;
+			assert.equal(typeof factory, 'function', 'jiti must load cursor.ts default export factory');
+
+			const commands = new Map();
+			let addProviderCalled = false;
+			const mockCmd = {
+				addCommand(command) {
+					commands.set(command.name, command);
+					return {dispose() {}};
+				},
+				addProvider() {
+					addProviderCalled = true;
+					throw new Error('cursor mod must never call addProvider');
+				},
+				hooks() {
+					return {dispose() {}};
+				},
+				on() {
+					return {dispose() {}};
+				},
+				ui: {
+					async select() { return undefined; },
+					async input() { return undefined; },
+					async confirm() { return false; },
+					notify() {},
+					setStatus() { return {dispose() {}}; },
+				},
+			};
+			factory(mockCmd);
+
+			assert.equal(addProviderCalled, false, 'jiti-loaded cursor.ts must never call addProvider');
+			assert.deepEqual([...commands.keys()], ['cursor'], 'jiti-loaded cursor.ts must register /cursor');
+			const usageResult = await commands.get('cursor').handler({});
+			assert.match(usageResult?.message ?? '', /\/cursor login/);
+			assert.match(usageResult?.message ?? '', /\/cursor status/);
+		}
+	} finally {
+		rmSync(home, {recursive: true, force: true});
+	}
 });
 
 const passed = [];

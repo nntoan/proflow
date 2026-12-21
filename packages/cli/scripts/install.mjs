@@ -17,30 +17,102 @@
 //                  (global) — resolved from --project/--global, never the
 //                  package directory.
 
-import {execFileSync} from 'node:child_process';
-import {spawnSync} from 'node:child_process';
-import {copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync} from 'node:fs';
+import {execFileSync, spawnSync} from 'node:child_process';
+import {createHash, randomBytes} from 'node:crypto';
+import {
+	chmodSync,
+	closeSync,
+	constants as fsConstants,
+	copyFileSync,
+	cpSync,
+	existsSync,
+	fchmodSync,
+	fstatSync,
+	fsyncSync,
+	linkSync,
+	lstatSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	readdirSync,
+	realpathSync,
+	renameSync,
+	rmSync,
+	statSync,
+	unlinkSync,
+	writeFileSync,
+	writeSync,
+} from 'node:fs';
+import http from 'node:http';
 import {homedir} from 'node:os';
-import {basename, dirname, join, relative, resolve} from 'node:path';
+import {basename, dirname, isAbsolute, join, relative, resolve, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {isDeepStrictEqual} from 'node:util';
 
 const SELF_DIR = dirname(fileURLToPath(import.meta.url));
 const VERSION = JSON.parse(readFileSync(join(SELF_DIR, '..', 'package.json'), 'utf8')).version;
 const MANIFEST = 'proflow.manifest.json';
 const CONFIG_NAMES = ['proflow.json', 'proflow.jsonc'];
 
+const CURSOR_PORT = 41937;
+const CURSOR_IDLE_MS = 600000;
+const CURSOR_API_KEY = '!node ~/.commandcode/scripts/cursor-proxy.mjs --ensure';
+const CURSOR_SECRET_RE = /^[0-9a-f]{64}$/;
+const CURSOR_PROXY_MODULES = Object.freeze([
+	'auth.mjs',
+	'catalog.mjs',
+	'cli.mjs',
+	'connect.mjs',
+	'history.mjs',
+	'kv-store.mjs',
+	'proto.mjs',
+	'providers-json.mjs',
+	'rotation.mjs',
+	'server.mjs',
+	'state.mjs',
+	'tool-bridge.mjs',
+	'usage.mjs',
+]);
+const CURSOR_FILES = [
+	'mods/cursor.ts',
+	'scripts/cursor-proxy.mjs',
+	'cursor-proxy.json',
+	'cursor-proxy.lock',
+	'cursor-auth.json',
+	'cursor-models.json',
+	'cursor-conversations.json',
+	'cursor-context-limits.json',
+];
+const CURSOR_DIRS = ['scripts/cursor-proxy'];
+const CURSOR_ENTRY = 'provider.cursor';
+const PROVIDERS_LOCK = 'providers.json.lock';
+const PROVIDERS_LOCK_STALE_MS = 30_000;
+const CURSOR_LOCK_NONCE_RE = /^[0-9a-f]{32}$/;
+export const STALE_CURSOR_TMP_RE =
+	/^\.(?:cursor-tmp(?:\.[A-Za-z0-9._-]+)?\.|cursor-[a-z0-9-]+(?:\.[a-z0-9-]+)?[.-]|providers\.json\.cursor-(?:[a-z0-9-]+[.-])?)(\d+)\.[0-9a-f]+\.tmp$/;
+export const STALE_CURSOR_LOCK_RELEASE_RE =
+	/^(?:cursor-proxy|providers\.json)\.lock\.release\.[0-9a-f]+\.(\d+)\.[0-9a-f]+$/;
+
 // Optional tool mods: package dir → the mod file it ships + the CLI it needs.
 const MODS = {
-	codegraph: {pkg: 'mod-codegraph', file: 'mods/codegraph.ts', cli: 'codegraph'},
-	gh: {pkg: 'mod-gh', file: 'mods/gh.ts', cli: 'gh'},
-	orca: {pkg: 'mod-orca', file: 'mods/orca.ts', cli: 'orca'},
+	codegraph: {pkg: 'mod-codegraph', file: 'mods/codegraph.ts', scripts: [], scriptDirs: [], globalOnly: false, cli: 'codegraph'},
+	cursor: {
+		pkg: 'mod-cursor',
+		file: 'mods/cursor.ts',
+		scripts: ['scripts/cursor-proxy.mjs'],
+		scriptDirs: ['scripts/cursor-proxy'],
+		globalOnly: true,
+		cli: null,
+	},
+	gh: {pkg: 'mod-gh', file: 'mods/gh.ts', scripts: [], scriptDirs: [], globalOnly: false, cli: 'gh'},
+	orca: {pkg: 'mod-orca', file: 'mods/orca.ts', scripts: [], scriptDirs: [], globalOnly: false, cli: 'orca'},
 };
 
 /**
  * What this scope actually holds, from the filesystem alone — never from
  * proflow.manifest.json. The gate, the pre-selection and the removal share it.
  */
-export function detectInstalled(ccDir) {
+export function detectInstalled(ccDir, {scope} = {}) {
 	const listing = dir => {
 		try {
 			return readdirSync(dir);
@@ -52,7 +124,10 @@ export function detectInstalled(ccDir) {
 	const skills = listing(join(ccDir, 'skills'));
 	const m2Skills = skills.filter(name => name.startsWith('m2-'));
 	const hook = existsSync(join(ccDir, 'hooks', 'm2'));
-	const modIds = Object.keys(MODS).filter(id => existsSync(join(modsDir, basename(MODS[id].file))));
+	const modIds = Object.keys(MODS).filter(id => {
+		if (scope && scope !== 'global' && MODS[id].globalOnly) return false;
+		return existsSync(join(modsDir, basename(MODS[id].file)));
+	});
 	const coreDirs = ['commands', 'skills', 'references', 'agents', 'docs'];
 	return {
 		core:
@@ -67,16 +142,21 @@ export function detectInstalled(ccDir) {
  * Remove the observed optional components `keep` no longer selects. Never the
  * core payload, never the config. Returns labels for the caller to report.
  */
-export function removeObserved(ccDir, keep, opts) {
-	const observed = detectInstalled(ccDir);
+export async function removeObserved(ccDir, keep, opts) {
+	const observed = detectInstalled(ccDir, {scope: opts?.scope});
 	const removed = [];
 	const drop = path => {
 		if (!opts.dryRun) rmSync(path, {recursive: true, force: true});
 	};
 	for (const id of observed.artifacts.mods) {
 		if ((keep.mods ?? []).includes(id)) continue;
-		drop(join(ccDir, 'mods', basename(MODS[id].file)));
-		removed.push(`${id} (mod)`);
+		if (id === 'cursor' && opts?.scope === 'global') {
+			const removedCursor = await removeCursorPack(ccDir, readManifest(ccDir), opts);
+			if (removedCursor) removed.push(`${id} (mod)`);
+		} else {
+			drop(join(ccDir, 'mods', basename(MODS[id].file)));
+			removed.push(`${id} (mod)`);
+		}
 	}
 	if (observed.packs.magento2 && !keep.magento2) {
 		for (const name of observed.artifacts.magento2.skills) drop(join(ccDir, 'skills', name));
@@ -99,7 +179,6 @@ export function removeObserved(ccDir, keep, opts) {
 	}
 	return removed;
 }
-
 
 const CLI_INSTALLERS = {
 	darwin: {gh: ['brew', ['install', 'gh']], orca: null, codegraph: ['npm', ['i', '-g', '@colbymchenry/codegraph']]},
@@ -178,7 +257,7 @@ function parseArgs(argv) {
 		else if (arg === '--dry-run') opts.dryRun = true;
 		else if (arg === '--magento2') opts.magento2 = true;
 		else if (arg === '--no-magento2') opts.magento2 = false;
-	else if (arg === '--no-holidays') opts.noHolidays = true;
+		else if (arg === '--no-holidays') opts.noHolidays = true;
 		else if (arg === '--mod') {
 			opts.mods = (argv[++i] ?? '')
 				.split(',')
@@ -193,12 +272,15 @@ function parseArgs(argv) {
 	return opts;
 }
 
+const findGlobalOnlyConflict = (opts, mods) =>
+	opts.scope === 'global' ? null : (mods ?? []).find(name => MODS[name]?.globalOnly) ?? null;
+
 function usage() {
 	info(`proflow ${VERSION} — provision the Command Code agent-skills pack
   (also: \`npx @nntoan/proflow install\`)
 
   proflow install   [--global] [--project <dir>] [--yes] [--force] [--dry-run]
-                    [--magento2] [--mod codegraph,gh,orca]
+                    [--magento2] [--mod codegraph,cursor,gh,orca]
   proflow uninstall [--global] [--dry-run]
   proflow status    [--global]
   proflow --version
@@ -207,11 +289,1689 @@ function usage() {
   --yes takes the defaults without prompting (required when stdin is not a TTY).`);
 }
 
+
+const isObj = v => typeof v === 'object' && v !== null && !Array.isArray(v);
+const sha256Hex = text => createHash('sha256').update(text, 'utf8').digest('hex');
+
+function tryLstat(p) {
+	try {
+		return lstatSync(p);
+	} catch (err) {
+		if (err?.code === 'ENOENT') return null;
+		throw err;
+	}
+}
+
+function fsyncDirBestEffort(dirPath) {
+	if (process.platform === 'win32') return;
+	let dirFd;
+	try {
+		dirFd = openSync(dirPath, fsConstants.O_RDONLY);
+		fsyncSync(dirFd);
+	} catch {
+		// best effort on filesystems that disallow directory fsync
+	} finally {
+		if (dirFd !== undefined) {
+			try { closeSync(dirFd); } catch (_err) { void _err; }
+		}
+	}
+}
+
+function validateRelativePath(entry, {allowSubdirs = false, label = 'path'} = {}) {
+	if (typeof entry !== 'string' || entry.length === 0) {
+		throw new Error(`invalid ${label}: must be a non-empty string`);
+	}
+	if (entry.includes('\0')) {
+		throw new Error(`invalid ${label}: null byte refused`);
+	}
+	if (isAbsolute(entry) || entry.startsWith('/') || entry.startsWith('\\') || /^[a-zA-Z]:/.test(entry)) {
+		throw new Error(`invalid ${label}: absolute path refused (${entry})`);
+	}
+	const segments = entry.split(/[/\\]/);
+	if (segments.some(seg => seg === '' || seg === '.' || seg === '..')) {
+		throw new Error(`invalid ${label}: path traversal or empty segment refused (${entry})`);
+	}
+	if (!allowSubdirs && segments.length !== 1) {
+		throw new Error(`invalid ${label}: nested path refused (${entry})`);
+	}
+	return segments;
+}
+
+function assertSafeDestinationPath(ccDir, relPath, {allowSubdirs = true, expectDir = null, label = 'destination path'} = {}) {
+	const segments = validateRelativePath(relPath, {allowSubdirs, label});
+	const ccStat = tryLstat(ccDir);
+	if (ccStat) {
+		if (ccStat.isSymbolicLink()) {
+			throw new Error(`refusing symlinked scope directory: ${ccDir}`);
+		}
+		if (!ccStat.isDirectory()) {
+			throw new Error(`scope path is not a directory: ${ccDir}`);
+		}
+	}
+
+	let cur = ccDir;
+	let deepestExisting = ccStat ? ccDir : null;
+	for (let i = 0; i < segments.length; i += 1) {
+		cur = join(cur, segments[i]);
+		const st = tryLstat(cur);
+		if (!st) break;
+		if (st.isSymbolicLink()) {
+			throw new Error(`refusing symlinked destination path: ${cur}`);
+		}
+		const isLeaf = i === segments.length - 1;
+		if (!isLeaf && !st.isDirectory()) {
+			throw new Error(`destination ancestor is not a directory: ${cur}`);
+		}
+		if (isLeaf && expectDir === true && !st.isDirectory()) {
+			throw new Error(`destination path must be a directory: ${cur}`);
+		}
+		if (isLeaf && expectDir === false && st.isDirectory()) {
+			throw new Error(`destination path must be a regular file: ${cur}`);
+		}
+		deepestExisting = cur;
+	}
+
+	if (ccStat && deepestExisting) {
+		const realCc = realpathSync(ccDir);
+		const realDeep = realpathSync(deepestExisting);
+		if (realDeep !== realCc && !realDeep.startsWith(`${realCc}${sep}`)) {
+			throw new Error(`destination path escapes scope directory: ${cur}`);
+		}
+	}
+	return join(ccDir, ...segments);
+}
+
+function isWithinRealDir(realBase, candidateReal) {
+	return candidateReal === realBase || candidateReal.startsWith(`${realBase}${sep}`);
+}
+
+function assertCanonicalTargetInCcDir(ccDir, targetPath, {expectDir = null, allowMissingLeaf = true, label = 'destination path'} = {}) {
+	const ccStat = tryLstat(ccDir);
+	if (!ccStat) {
+		throw new Error(`scope directory does not exist: ${ccDir}`);
+	}
+	if (ccStat.isSymbolicLink()) {
+		throw new Error(`refusing symlinked scope directory: ${ccDir}`);
+	}
+	if (!ccStat.isDirectory()) {
+		throw new Error(`scope path is not a directory: ${ccDir}`);
+	}
+	const realCc = realpathSync(ccDir);
+	const rel = relative(ccDir, targetPath);
+	const segments = validateRelativePath(rel, {allowSubdirs: true, label});
+
+	let cur = ccDir;
+	for (let i = 0; i < segments.length - 1; i += 1) {
+		cur = join(cur, segments[i]);
+		const st = tryLstat(cur);
+		if (!st) {
+			throw new Error(`destination ancestor does not exist: ${cur}`);
+		}
+		if (st.isSymbolicLink()) {
+			throw new Error(`refusing symlinked destination path: ${cur}`);
+		}
+		if (!st.isDirectory()) {
+			throw new Error(`destination ancestor is not a directory: ${cur}`);
+		}
+	}
+
+	const parentPath = dirname(join(ccDir, ...segments));
+	const realParent = realpathSync(parentPath);
+	if (!isWithinRealDir(realCc, realParent)) {
+		throw new Error(`destination parent escapes scope directory: ${parentPath}`);
+	}
+
+	const leafName = segments[segments.length - 1];
+	const safeTarget = join(realParent, leafName);
+	const leafStat = tryLstat(safeTarget);
+	if (leafStat) {
+		if (leafStat.isSymbolicLink()) {
+			throw new Error(`refusing symlinked destination path: ${safeTarget}`);
+		}
+		if (expectDir === true && !leafStat.isDirectory()) {
+			throw new Error(`destination path must be a directory: ${safeTarget}`);
+		}
+		if (expectDir === false && leafStat.isDirectory()) {
+			throw new Error(`destination path must be a regular file: ${safeTarget}`);
+		}
+		const realLeaf = realpathSync(safeTarget);
+		if (!isWithinRealDir(realCc, realLeaf)) {
+			throw new Error(`destination path escapes scope directory: ${safeTarget}`);
+		}
+	} else if (!allowMissingLeaf) {
+		return null;
+	}
+
+	return {realCc, realParent, safeTarget, leafStat};
+}
+
+function mkdirSafeInCcDir(ccDir, dirPath, mode = 0o755) {
+	let ccStat = tryLstat(ccDir);
+	if (!ccStat) {
+		mkdirSync(ccDir, {recursive: true, mode});
+		ccStat = tryLstat(ccDir);
+	}
+	if (!ccStat || ccStat.isSymbolicLink() || !ccStat.isDirectory()) {
+		throw new Error(`refusing unsafe scope directory: ${ccDir}`);
+	}
+	const realCc = realpathSync(ccDir);
+	const rel = relative(ccDir, dirPath);
+	if (rel === '' || rel === '.') return realCc;
+
+	const segments = validateRelativePath(rel, {allowSubdirs: true, label: 'directory'});
+	let cur = ccDir;
+	for (const seg of segments) {
+		cur = join(cur, seg);
+		let st = tryLstat(cur);
+		if (!st) {
+			try {
+				mkdirSync(cur, {mode});
+			} catch (err) {
+				if (err?.code !== 'EEXIST') throw err;
+			}
+			st = tryLstat(cur);
+		}
+		if (!st || st.isSymbolicLink()) {
+			throw new Error(`refusing symlinked destination path: ${cur}`);
+		}
+		if (!st.isDirectory()) {
+			throw new Error(`destination ancestor is not a directory: ${cur}`);
+		}
+		const realCur = realpathSync(cur);
+		if (!isWithinRealDir(realCc, realCur)) {
+			throw new Error(`destination directory escapes scope directory: ${cur}`);
+		}
+	}
+	return realpathSync(cur);
+}
+
+function unlinkSafeInCcDir(ccDir, targetPath, {expectedDev = null, expectedIno = null} = {}) {
+	if (!tryLstat(ccDir)) return false;
+	const checked = assertCanonicalTargetInCcDir(ccDir, targetPath, {expectDir: false, allowMissingLeaf: true, label: 'unlink target'});
+	if (!checked || !checked.leafStat) return false;
+	const st = tryLstat(checked.safeTarget);
+	if (!st) return false;
+	if (st.isSymbolicLink() || !st.isFile()) {
+		throw new Error(`refusing to unlink non-regular file: ${checked.safeTarget}`);
+	}
+	if (expectedDev !== null && st.dev !== expectedDev) return false;
+	if (expectedIno !== null && st.ino !== expectedIno) return false;
+	try {
+		unlinkSync(checked.safeTarget);
+		return true;
+	} catch (err) {
+		if (err?.code === 'ENOENT') return false;
+		throw err;
+	}
+}
+
+function rmSafeInCcDir(ccDir, targetPath, {recursive = false, force = true} = {}) {
+	const ccStat = tryLstat(ccDir);
+	if (!ccStat) {
+		if (force) return false;
+		throw new Error(`scope directory does not exist: ${ccDir}`);
+	}
+	if (ccStat.isSymbolicLink() || !ccStat.isDirectory()) {
+		throw new Error(`refusing unsafe scope directory: ${ccDir}`);
+	}
+	const realCc = realpathSync(ccDir);
+	const rel = relative(ccDir, targetPath);
+	const segments = validateRelativePath(rel, {allowSubdirs: true, label: 'remove target'});
+
+	let cur = ccDir;
+	for (let i = 0; i < segments.length - 1; i += 1) {
+		cur = join(cur, segments[i]);
+		const st = tryLstat(cur);
+		if (!st) {
+			if (force) return false;
+			throw new Error(`destination ancestor does not exist: ${cur}`);
+		}
+		if (st.isSymbolicLink()) {
+			throw new Error(`refusing symlinked destination path: ${cur}`);
+		}
+		if (!st.isDirectory()) {
+			throw new Error(`destination ancestor is not a directory: ${cur}`);
+		}
+	}
+
+	const parentPath = dirname(join(ccDir, ...segments));
+	const realParent = realpathSync(parentPath);
+	if (!isWithinRealDir(realCc, realParent)) {
+		throw new Error(`destination parent escapes scope directory: ${parentPath}`);
+	}
+	const safeTarget = join(realParent, segments[segments.length - 1]);
+	const leafStat = tryLstat(safeTarget);
+	if (!leafStat) {
+		if (force) return false;
+		throw new Error(`remove target does not exist: ${safeTarget}`);
+	}
+	if (leafStat.isSymbolicLink()) {
+		throw new Error(`refusing symlinked destination path: ${safeTarget}`);
+	}
+	if (!recursive && leafStat.isDirectory()) {
+		throw new Error(`destination path must be a regular file: ${safeTarget}`);
+	}
+	const realLeaf = realpathSync(safeTarget);
+	if (!isWithinRealDir(realCc, realLeaf)) {
+		throw new Error(`destination path escapes scope directory: ${safeTarget}`);
+	}
+
+	if (!recursive) {
+		try {
+			unlinkSync(safeTarget);
+			return true;
+		} catch (err) {
+			if (force && err?.code === 'ENOENT') return false;
+			throw err;
+		}
+	}
+	rmSync(safeTarget, {recursive: true, force});
+	return true;
+}
+
+export function defaultCheckWindowsAcl(filePath, {execFileSyncImpl = execFileSync, env = process.env} = {}) {
+	let out;
+	try {
+		out = execFileSyncImpl('icacls', [filePath], {
+			encoding: 'utf8',
+			stdio: ['ignore', 'pipe', 'ignore'],
+			timeout: 2_000,
+		});
+	} catch {
+		throw new Error(
+			`${filePath} cannot be verified as owner-only on Windows (icacls unavailable); restrict ACLs to the current user only (e.g. icacls "${filePath}" /inheritance:r /grant:r "%USERNAME%:F"), then retry`,
+		);
+	}
+	const lines = String(out ?? '')
+		.split(/\r?\n/)
+		.map(l => l.trim())
+		.filter(l => l.length > 0 && !/^Successfully processed/i.test(l));
+	if (lines.length === 0) {
+		throw new Error(
+			`${filePath} Windows ACL verification returned no entries; restrict ACLs to the current user only (e.g. icacls "${filePath}" /inheritance:r /grant:r "%USERNAME%:F"), then retry`,
+		);
+	}
+	const username = (env?.USERNAME || '').toLowerCase();
+	const userDomain = (env?.USERDOMAIN || '').toLowerCase();
+	const allowedPrincipals = new Set([
+		'nt authority\\system',
+		...(username ? [username, ...(userDomain ? [`${userDomain}\\${username}`] : [])] : []),
+	]);
+	let parsedEntries = 0;
+	for (const line of lines) {
+		let entry = line;
+		if (entry.toLowerCase().startsWith(filePath.toLowerCase())) {
+			entry = entry.slice(filePath.length).trim();
+		}
+		const colonIdx = entry.indexOf(':');
+		if (colonIdx <= 0) continue;
+		const principal = entry.slice(0, colonIdx).trim().toLowerCase();
+		const perms = entry.slice(colonIdx + 1).trim();
+		if (!principal || !/^\([^)]+\)/.test(perms)) continue;
+		parsedEntries += 1;
+		if (!allowedPrincipals.has(principal)) {
+			throw new Error(
+				`${filePath} has unsafe Windows ACL granting access to "${principal}"; restrict ACLs to the current user only (e.g. icacls "${filePath}" /inheritance:r /grant:r "%USERNAME%:F"), then retry`,
+			);
+		}
+	}
+	if (parsedEntries === 0) {
+		throw new Error(
+			`${filePath} Windows ACL output could not be parsed (zero parseable ACL entries); restrict ACLs to the current user only (e.g. icacls "${filePath}" /inheritance:r /grant:r "%USERNAME%:F"), then retry`,
+		);
+	}
+}
+
+export function applyWindowsOwnerOnlyAcl(
+	filePath,
+	{execFileSyncImpl = execFileSync, env = process.env, platform = process.platform} = {},
+) {
+	if (platform !== 'win32') return;
+	const username = String(env?.USERNAME || '').trim();
+	const userDomain = String(env?.USERDOMAIN || '').trim();
+	const userPrincipal = username ? (userDomain ? `${userDomain}\\${username}` : username) : '';
+	if (!userPrincipal) {
+		throw new Error(
+			`${filePath} cannot be hardened as owner-only on Windows (USERNAME unavailable); restrict ACLs to the current user only (e.g. icacls "${filePath}" /inheritance:r /grant:r "*S-1-5-18:(F)" /grant:r "%USERNAME%:(F)"), then retry`,
+		);
+	}
+	try {
+		execFileSyncImpl(
+			'icacls',
+			[filePath, '/inheritance:r', '/grant:r', '*S-1-5-18:(F)', '/grant:r', `${userPrincipal}:(F)`],
+			{
+				encoding: 'utf8',
+				stdio: ['ignore', 'pipe', 'pipe'],
+				timeout: 5_000,
+			},
+		);
+	} catch (err) {
+		const detail = err?.message ? ` (${err.message})` : '';
+		throw new Error(
+			`${filePath} failed to apply owner-only Windows ACLs${detail}; restrict ACLs to the current user only (e.g. icacls "${filePath}" /inheritance:r /grant:r "*S-1-5-18:(F)" /grant:r "%USERNAME%:(F)"), then retry`,
+		);
+	}
+}
+
+export function assertExactOwnerOnlyFile(filePath, {platform = process.platform, checkWindowsAcl = undefined} = {}) {
+	const st = tryLstat(filePath);
+	if (!st || st.isSymbolicLink() || !st.isFile()) {
+		throw new Error(`${filePath} must be a regular file`);
+	}
+	if (platform === 'win32') {
+		const checker = checkWindowsAcl === undefined ? defaultCheckWindowsAcl : checkWindowsAcl;
+		if (typeof checker !== 'function') {
+			throw new Error(
+				`${filePath} cannot be verified as owner-only on Windows; restrict ACLs to the current user only (e.g. icacls "${filePath}" /inheritance:r /grant:r "%USERNAME%:F"), then retry`,
+			);
+		}
+		checker(filePath);
+		return st;
+	}
+	if (typeof checkWindowsAcl === 'function') {
+		checkWindowsAcl(filePath);
+	}
+	if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+		throw new Error(`${filePath} is not owned by the current user; fix ownership and run chmod 600 ${filePath}, then retry`);
+	}
+	if ((st.mode & 0o777) !== 0o600) {
+		throw new Error(`${filePath} has unsafe permissions; run chmod 600 ${filePath} and retry`);
+	}
+	return st;
+}
+
+function validateManifestForUninstall(ccDir, manifest) {
+	if (!isObj(manifest)) throw new Error('manifest must be a JSON object');
+	const checkList = (arr, subdir, {ext = '', allowSubdirs = false, label}) => {
+		if (arr === undefined || arr === null) return;
+		if (!Array.isArray(arr)) throw new Error(`invalid manifest ${label}: must be an array`);
+		for (const item of arr) {
+			validateRelativePath(item, {allowSubdirs, label: `manifest ${label}`});
+			const rel = subdir ? join(subdir, `${item}${ext}`) : `${item}${ext}`;
+			assertSafeDestinationPath(ccDir, rel, {allowSubdirs: true, label: `manifest ${label}`});
+		}
+	};
+
+	checkList(manifest.commands, 'commands', {ext: '.md', label: 'commands'});
+	checkList(manifest.references, 'references', {ext: '.md', label: 'references'});
+	checkList(manifest.skills, 'skills', {label: 'skills'});
+	checkList(manifest.agents, 'agents', {ext: '.md', label: 'agents'});
+	checkList(manifest.mods, 'mods', {label: 'mods'});
+	checkList(manifest.docs, 'docs', {label: 'docs'});
+	checkList(manifest.scripts, 'scripts', {label: 'scripts'});
+
+	if (manifest.config !== undefined && manifest.config !== null) {
+		validateRelativePath(manifest.config, {allowSubdirs: false, label: 'manifest config'});
+		assertSafeDestinationPath(ccDir, manifest.config, {allowSubdirs: false, label: 'manifest config'});
+	}
+
+	if (manifest.magento2 !== undefined && manifest.magento2 !== null) {
+		if (!isObj(manifest.magento2)) throw new Error('invalid manifest magento2: must be an object');
+		checkList(manifest.magento2.skills, 'skills', {label: 'magento2.skills'});
+		checkList(manifest.magento2.commands, 'commands', {ext: '.md', label: 'magento2.commands'});
+		checkList(manifest.magento2.agents, 'agents', {ext: '.md', label: 'magento2.agents'});
+	}
+
+	const checkCursorSection = (section, prefix) => {
+		if (section === undefined || section === null) return;
+		if (!isObj(section)) throw new Error(`invalid manifest ${prefix}: must be an object`);
+		checkList(section.files, '', {allowSubdirs: true, label: `${prefix}.files`});
+		checkList(section.dirs, '', {allowSubdirs: true, label: `${prefix}.dirs`});
+	};
+	checkCursorSection(manifest.cursor, 'cursor');
+	if (manifest.pending === true && isObj(manifest.intended)) {
+		checkCursorSection(manifest.intended.cursor, 'intended.cursor');
+	}
+}
+
+export function writeFileAtomic(
+	dest,
+	data,
+	mode = 0o644,
+	{
+		tmpPrefix = null,
+		ccDir = null,
+		beforeRename = null,
+		platform = process.platform,
+		applyWindowsAcl = undefined,
+		checkWindowsAcl = undefined,
+	} = {},
+) {
+	let writeDir;
+	let safeDest;
+	if (ccDir) {
+		mkdirSafeInCcDir(ccDir, dirname(dest));
+		const pre = assertCanonicalTargetInCcDir(ccDir, dest, {expectDir: false, allowMissingLeaf: true, label: basename(dest)});
+		writeDir = pre.realParent;
+		safeDest = pre.safeTarget;
+	} else {
+		const dir = dirname(dest);
+		const preDirStat = tryLstat(dir);
+		if (preDirStat?.isSymbolicLink()) {
+			throw new Error(`refusing symlinked destination directory: ${dir}`);
+		}
+		mkdirSync(dir, {recursive: true});
+		const dirStat = tryLstat(dir);
+		if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+			throw new Error(`refusing unsafe destination directory: ${dir}`);
+		}
+		const leafStat = tryLstat(dest);
+		if (leafStat?.isSymbolicLink()) {
+			throw new Error(`refusing symlinked destination path: ${dest}`);
+		}
+		writeDir = realpathSync(dir);
+		safeDest = join(writeDir, basename(dest));
+	}
+
+	const tmpName = tmpPrefix
+		? `${tmpPrefix}${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+		: `.${basename(dest)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+	const tmp = join(writeDir, tmpName);
+	let fd;
+	try {
+		fd = openSync(tmp, 'wx', mode);
+		const buf = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8');
+		for (let off = 0; off < buf.length; ) off += writeSync(fd, buf, off, buf.length - off);
+		if (platform !== 'win32') {
+			try { fchmodSync(fd, mode); } catch (_err) { void _err; }
+		}
+		fsyncSync(fd);
+		closeSync(fd);
+		fd = undefined;
+		if (platform !== 'win32') {
+			try { chmodSync(tmp, mode); } catch (_err) { void _err; }
+		}
+
+		const enforceWindowsAcl =
+			(mode === 0o600 && platform === 'win32') ||
+			applyWindowsAcl !== undefined ||
+			checkWindowsAcl !== undefined;
+
+		if (enforceWindowsAcl) {
+			if (applyWindowsAcl !== undefined) {
+				if (typeof applyWindowsAcl !== 'function') {
+					throw new Error(`${safeDest} cannot apply owner-only Windows ACLs: invalid applyWindowsAcl handler`);
+				}
+				applyWindowsAcl(tmp);
+			} else if (platform === 'win32') {
+				applyWindowsOwnerOnlyAcl(tmp, {platform});
+			}
+		}
+
+		if (typeof beforeRename === 'function') {
+			const decision = beforeRename({realParent: writeDir, safeDest, tmp});
+			if (decision?.abort) {
+				try { unlinkSync(tmp); } catch (_err) { void _err; }
+				return {written: false};
+			}
+		}
+
+		if (ccDir) {
+			const post = assertCanonicalTargetInCcDir(ccDir, dest, {expectDir: false, allowMissingLeaf: true, label: basename(dest)});
+			if (post.realParent !== writeDir) {
+				throw new Error(`destination parent changed before rename: ${dest}`);
+			}
+			safeDest = post.safeTarget;
+		} else {
+			const dirStat = tryLstat(dirname(dest));
+			if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory() || realpathSync(dirname(dest)) !== writeDir) {
+				throw new Error(`destination directory changed before rename: ${dest}`);
+			}
+			const leafStat = tryLstat(safeDest);
+			if (leafStat?.isSymbolicLink()) {
+				throw new Error(`refusing symlinked destination path: ${safeDest}`);
+			}
+		}
+
+		const tmpSt = tryLstat(tmp);
+		if (!tmpSt || tmpSt.isSymbolicLink() || !tmpSt.isFile()) {
+			throw new Error(`temporary file altered before rename: ${tmp}`);
+		}
+		const existedBeforeRename = tryLstat(safeDest) !== null;
+		renameSync(tmp, safeDest);
+		fsyncDirBestEffort(writeDir);
+		if (enforceWindowsAcl) {
+			try {
+				assertExactOwnerOnlyFile(safeDest, {platform, checkWindowsAcl});
+			} catch (aclErr) {
+				if (!existedBeforeRename) {
+					try { rmSync(safeDest, {force: true}); } catch (_err) { void _err; }
+				}
+				throw aclErr;
+			}
+		}
+		return {written: true};
+	} catch (error) {
+		if (fd !== undefined) try { closeSync(fd); } catch (_err) { void _err; }
+		try { rmSync(tmp, {force: true}); } catch (_err) { void _err; }
+		throw error;
+	}
+}
+
+const copyFileAtomic = (src, dest, mode = 0o644, opts = {}) => writeFileAtomic(dest, readFileSync(src), mode, opts);
+
+export function reconcileStaleCursorTmpFiles(ccDir, {dryRun = false, isPidAliveImpl = isPidAlive} = {}) {
+	const ccStat = tryLstat(ccDir);
+	if (!ccStat || ccStat.isSymbolicLink() || !ccStat.isDirectory()) return 0;
+	const realCc = realpathSync(ccDir);
+	const scanDirs = [
+		ccDir,
+		join(ccDir, 'scripts'),
+		join(ccDir, 'mods'),
+		join(ccDir, 'scripts', 'cursor-proxy'),
+	];
+	let cleaned = 0;
+	for (const dir of scanDirs) {
+		const st = tryLstat(dir);
+		if (!st || st.isSymbolicLink() || !st.isDirectory()) continue;
+		const realDir = realpathSync(dir);
+		if (!isWithinRealDir(realCc, realDir)) continue;
+		let entries;
+		try { entries = readdirSync(realDir); } catch { continue; }
+		for (const name of entries) {
+			const match =
+				STALE_CURSOR_TMP_RE.exec(name) ??
+				(dir === ccDir ? STALE_CURSOR_LOCK_RELEASE_RE.exec(name) : null);
+			if (!match) continue;
+			const embeddedPid = Number(match[1]);
+			if (!Number.isSafeInteger(embeddedPid) || embeddedPid <= 0) continue;
+			if (isPidAliveImpl(embeddedPid)) continue;
+			const full = join(dir, name);
+			const fst = tryLstat(join(realDir, name));
+			if (!fst || fst.isSymbolicLink() || !fst.isFile()) continue;
+			if (dryRun) {
+				info(`  remove ${full}`);
+			} else {
+				try {
+					if (unlinkSafeInCcDir(ccDir, full)) cleaned += 1;
+				} catch (_err) {
+					void _err;
+				}
+			}
+		}
+	}
+	return cleaned;
+}
+
+function listFilesRecursive(rootDir, prefix = '') {
+	const files = [];
+	for (const entry of readdirSync(rootDir, {withFileTypes: true}).sort((a, b) => a.name.localeCompare(b.name))) {
+		const rel = prefix ? join(prefix, entry.name) : entry.name;
+		const full = join(rootDir, entry.name);
+		if (entry.isSymbolicLink()) throw new Error(`unexpected symlink in package payload: ${full}`);
+		if (entry.isDirectory()) files.push(...listFilesRecursive(full, rel));
+		else if (entry.isFile()) files.push({rel, src: full});
+	}
+	return files;
+}
+
+function parseJsonSpans(text) {
+	let pos = 0;
+	const len = text.length;
+	const ws = () => { while (pos < len && (text[pos] === ' ' || text[pos] === '\t' || text[pos] === '\r' || text[pos] === '\n')) pos += 1; };
+	const str = () => {
+		const start = pos;
+		if (text[pos++] !== '"') throw new SyntaxError(`Expected '"' at ${start}`);
+		while (pos < len) {
+			const ch = text[pos];
+			if (ch === '\\') {
+				if (++pos >= len) throw new SyntaxError('Unterminated escape');
+				pos += text[pos] === 'u' ? 5 : 1;
+				if (pos > len) throw new SyntaxError('Incomplete unicode escape');
+			} else if (ch === '"') return {type: 'string', start, end: ++pos, value: JSON.parse(text.slice(start, pos))};
+			else if (text.charCodeAt(pos) < 0x20) throw new SyntaxError(`Control char at ${pos}`);
+			else pos += 1;
+		}
+		throw new SyntaxError('Unterminated string');
+	};
+	const val = () => {
+		ws();
+		if (pos >= len) throw new SyntaxError('Unexpected EOF');
+		const ch = text[pos];
+		if (ch === '{') {
+			const start = pos++;
+			const members = [];
+			ws();
+			if (text[pos] === '}') return {type: 'object', start, end: ++pos, members};
+			for (;;) {
+				ws();
+				const k = str();
+				ws();
+				if (text[pos++] !== ':') throw new SyntaxError(`Expected ':' at ${pos - 1}`);
+				const v = val();
+				members.push({key: k.value, keyStart: k.start, valueStart: v.start, valueEnd: v.end, value: v});
+				ws();
+				if (text[pos] === ',') { pos += 1; continue; }
+				if (text[pos] === '}') return {type: 'object', start, end: ++pos, members};
+				throw new SyntaxError(`Expected ',' or '}' at ${pos}`);
+			}
+		}
+		if (ch === '[') {
+			const start = pos++;
+			ws();
+			if (text[pos] === ']') return {type: 'array', start, end: ++pos};
+			for (;;) {
+				val();
+				ws();
+				if (text[pos] === ',') { pos += 1; continue; }
+				if (text[pos] === ']') return {type: 'array', start, end: ++pos};
+				throw new SyntaxError(`Expected ',' or ']' at ${pos}`);
+			}
+		}
+		if (ch === '"') return str();
+		if (ch === '-' || (ch >= '0' && ch <= '9')) {
+			const start = pos;
+			const m = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(text.slice(pos));
+			if (!m) throw new SyntaxError(`Invalid number at ${pos}`);
+			pos += m[0].length;
+			return {type: 'primitive', start, end: pos};
+		}
+		for (const lit of ['true', 'false', 'null']) {
+			if (text.startsWith(lit, pos)) { const start = pos; pos += lit.length; return {type: 'primitive', start, end: pos}; }
+		}
+		throw new SyntaxError(`Unexpected token at ${pos}`);
+	};
+	const root = val();
+	ws();
+	if (pos !== len) throw new SyntaxError(`Trailing token at ${pos}`);
+	return root;
+}
+
+function inspectProvidersAst(raw) {
+	const ast = parseJsonSpans(raw);
+	if (ast.type !== 'object') throw new Error('providers.json root must be an object');
+	const pIndices = [];
+	for (let i = 0; i < ast.members.length; i += 1) {
+		if (ast.members[i].key === 'provider') pIndices.push(i);
+	}
+	if (pIndices.length > 1) {
+		throw new Error('providers.json contains duplicate top-level "provider" keys; resolve duplicates manually and retry');
+	}
+	if (pIndices.length === 0) {
+		return {ast, pIdx: -1, pm: null, pObj: null, cIdx: -1, cm: null};
+	}
+	const pIdx = pIndices[0];
+	const pm = ast.members[pIdx];
+	if (pm.value.type !== 'object') throw new Error('"provider" in providers.json must be an object');
+	const pObj = pm.value;
+	const cIndices = [];
+	for (let i = 0; i < pObj.members.length; i += 1) {
+		if (pObj.members[i].key === 'cursor') cIndices.push(i);
+	}
+	if (cIndices.length > 1) {
+		throw new Error('providers.json contains duplicate "provider.cursor" keys; resolve duplicates manually and retry');
+	}
+	const cIdx = cIndices.length === 1 ? cIndices[0] : -1;
+	const cm = cIdx === -1 ? null : pObj.members[cIdx];
+	return {ast, pIdx, pm, pObj, cIdx, cm};
+}
+
+const lineIndentAt = (text, i) => {
+	const p = text.slice(text.lastIndexOf('\n', i - 1) + 1, i);
+	return /^[ \t]*$/.test(p) ? p : null;
+};
+
+const fmtJson = (v, ind, unit, eol) =>
+	JSON.stringify(v, null, unit).split('\n').map((l, i) => (i === 0 ? l : `${ind}${l}`)).join(eol);
+
+function upsertProviderCursorLossless(raw, entry) {
+	if (raw === null) return `${JSON.stringify({provider: {cursor: entry}}, null, 2)}\n`;
+	const {ast, pm, pObj, cm} = inspectProvidersAst(raw);
+	const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+	const im = /\n([ \t]+)"/.exec(raw);
+	const unit = !im ? '  ' : im[1].startsWith('\t') ? '\t' : im[1].length >= 4 ? '    ' : '  ';
+
+	let edited;
+	if (pm) {
+		if (cm) {
+			if (isDeepStrictEqual(JSON.parse(raw.slice(cm.valueStart, cm.valueEnd)), entry)) return raw;
+			const ind = lineIndentAt(raw, cm.keyStart);
+			const val = ind !== null ? fmtJson(entry, ind, unit, eol) : JSON.stringify(entry);
+			edited = raw.slice(0, cm.valueStart) + val + raw.slice(cm.valueEnd);
+		} else if (pObj.members.length > 0) {
+			const last = pObj.members.at(-1);
+			const ind = lineIndentAt(raw, last.keyStart);
+			const ins = ind !== null ? `,${eol}${ind}"cursor": ${fmtJson(entry, ind, unit, eol)}` : `, "cursor": ${JSON.stringify(entry)}`;
+			edited = raw.slice(0, last.valueEnd) + ins + raw.slice(last.valueEnd);
+		} else {
+			const pInd = lineIndentAt(raw, pm.keyStart);
+			const inner = pInd !== null ? `${eol}${pInd}${unit}"cursor": ${fmtJson(entry, pInd + unit, unit, eol)}${eol}${pInd}` : `"cursor": ${JSON.stringify(entry)}`;
+			edited = raw.slice(0, pObj.start + 1) + inner + raw.slice(pObj.end - 1);
+		}
+	} else {
+		const pVal = {cursor: entry};
+		if (ast.members.length > 0) {
+			const last = ast.members.at(-1);
+			const ind = lineIndentAt(raw, last.keyStart);
+			const ins = ind !== null ? `,${eol}${ind}"provider": ${fmtJson(pVal, ind, unit, eol)}` : `, "provider": ${JSON.stringify(pVal)}`;
+			edited = raw.slice(0, last.valueEnd) + ins + raw.slice(last.valueEnd);
+		} else {
+			edited = raw.slice(0, ast.start + 1) + `${eol}${unit}"provider": ${fmtJson(pVal, unit, unit, eol)}${eol}` + raw.slice(ast.end - 1);
+		}
+	}
+	JSON.parse(edited);
+	return edited;
+}
+
+function removeMemberSpan(raw, members, targetIdx) {
+	const target = members[targetIdx];
+	if (targetIdx < members.length - 1) {
+		const next = members[targetIdx + 1];
+		return raw.slice(0, target.keyStart) + raw.slice(next.keyStart);
+	}
+	const prev = members[targetIdx - 1];
+	return raw.slice(0, prev.valueEnd) + raw.slice(target.valueEnd);
+}
+
+export function removeProviderCursorLossless(raw) {
+	const {ast, pIdx, pObj, cIdx} = inspectProvidersAst(raw);
+	if (pIdx === -1 || cIdx === -1) return {changed: false, deleteFile: false, text: raw};
+
+	let edited;
+	if (pObj.members.length > 1) {
+		edited = removeMemberSpan(raw, pObj.members, cIdx);
+	} else if (ast.members.length > 1) {
+		edited = removeMemberSpan(raw, ast.members, pIdx);
+	} else {
+		return {changed: true, deleteFile: true, text: null};
+	}
+	JSON.parse(edited);
+	return {changed: true, deleteFile: false, text: edited};
+}
+
+function sleepSyncMs(ms) {
+	const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+	Atomics.wait(sleepBuf, 0, 0, ms);
+}
+
+export function parseProvidersLock(text) {
+	const line = String(text ?? '').trim();
+	if (!line || line.includes('\n') || line.includes('\r')) return null;
+	const m = /^pid=(\d+)\s+phase=editing\s+nonce=([0-9a-f]{32})\s+startedAt=(\S+)$/.exec(line);
+	if (!m) return null;
+	const pid = Number(m[1]);
+	const startedAtMs = Date.parse(m[3]);
+	if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isFinite(startedAtMs)) return null;
+	return {pid, phase: 'editing', nonce: m[2], startedAt: m[3], startedAtMs};
+}
+
+export function withProvidersJsonLock(ccDir, fn, {timeoutMs = 5000, staleMs = PROVIDERS_LOCK_STALE_MS} = {}) {
+	const lockPath = assertSafeDestinationPath(ccDir, PROVIDERS_LOCK, {allowSubdirs: false, expectDir: false, label: PROVIDERS_LOCK});
+	const realCc = mkdirSafeInCcDir(ccDir, ccDir);
+	const checked = assertCanonicalTargetInCcDir(ccDir, lockPath, {expectDir: false, allowMissingLeaf: true, label: PROVIDERS_LOCK});
+	const safeLockPath = checked.safeTarget;
+
+	const nonce = randomBytes(16).toString('hex');
+	const startedAt = new Date().toISOString();
+	const sentinel = `pid=${process.pid} phase=editing nonce=${nonce} startedAt=${startedAt}\n`;
+	const deadline = Date.now() + timeoutMs;
+	let acquired = false;
+	let lockDev = null;
+	let lockIno = null;
+
+	while (!acquired) {
+		const tmpLock = join(realCc, `.providers.json.cursor-lock.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+		let fd;
+		let eexist = false;
+		try {
+			fd = openSync(tmpLock, 'wx', 0o600);
+			const buf = Buffer.from(sentinel, 'utf8');
+			for (let off = 0; off < buf.length; ) off += writeSync(fd, buf, off, buf.length - off);
+			if (process.platform !== 'win32') {
+				try { fchmodSync(fd, 0o600); } catch (_err) { void _err; }
+			}
+			fsyncSync(fd);
+			const tmpSt = fstatSync(fd);
+			closeSync(fd);
+			fd = undefined;
+			if (process.platform !== 'win32') {
+				try { chmodSync(tmpLock, 0o600); } catch (_err) { void _err; }
+			}
+
+			try {
+				linkSync(tmpLock, safeLockPath);
+				lockDev = tmpSt.dev;
+				lockIno = tmpSt.ino;
+				fsyncDirBestEffort(realCc);
+				acquired = true;
+			} catch (linkErr) {
+				if (linkErr?.code === 'EEXIST') {
+					eexist = true;
+				} else if (linkErr?.code === 'EXDEV' || linkErr?.code === 'EPERM' || linkErr?.code === 'ENOTSUP') {
+					// Fallback ONLY when hard links are unsupported on the filesystem.
+					let fallbackFd;
+					try {
+						fallbackFd = openSync(safeLockPath, 'wx', 0o600);
+						for (let off = 0; off < buf.length; ) off += writeSync(fallbackFd, buf, off, buf.length - off);
+						if (process.platform !== 'win32') {
+							try { fchmodSync(fallbackFd, 0o600); } catch (_err) { void _err; }
+						}
+						fsyncSync(fallbackFd);
+						const fbSt = fstatSync(fallbackFd);
+						closeSync(fallbackFd);
+						fallbackFd = undefined;
+						if (process.platform !== 'win32') {
+							try { chmodSync(safeLockPath, 0o600); } catch (_err) { void _err; }
+						}
+						lockDev = fbSt.dev;
+						lockIno = fbSt.ino;
+						fsyncDirBestEffort(realCc);
+						acquired = true;
+					} catch (fbErr) {
+						if (fallbackFd !== undefined) try { closeSync(fallbackFd); } catch (_err) { void _err; }
+						if (fbErr?.code === 'EEXIST') {
+							eexist = true;
+						} else {
+							throw fbErr;
+						}
+					}
+				} else {
+					throw linkErr;
+				}
+			}
+		} finally {
+			if (fd !== undefined) try { closeSync(fd); } catch (_err) { void _err; }
+			try { unlinkSync(tmpLock); } catch (_err) { void _err; }
+		}
+
+		if (acquired) break;
+		if (!eexist) continue;
+
+		assertCanonicalTargetInCcDir(ccDir, lockPath, {expectDir: false, allowMissingLeaf: true, label: PROVIDERS_LOCK});
+		const st = tryLstat(safeLockPath);
+		if (!st) continue;
+		if (st.isSymbolicLink() || !st.isFile()) {
+			throw new Error(`refusing symlinked lockfile: ${lockPath}`);
+		}
+		let recovered = false;
+		try {
+			const rawLock = readFileSync(safeLockPath, 'utf8');
+			const parsed = parseProvidersLock(rawLock);
+			let stale = false;
+			if (parsed !== null) {
+				stale = !isPidAlive(parsed.pid) || Date.now() - parsed.startedAtMs > staleMs;
+			} else {
+				const legacyPidMatch = /\bpid=(\d+)\b/.exec(rawLock);
+				const legacyPid = legacyPidMatch ? Number(legacyPidMatch[1]) : null;
+				stale =
+					(Number.isSafeInteger(legacyPid) && legacyPid > 0 && !isPidAlive(legacyPid)) ||
+					Date.now() - st.mtimeMs > 1_000;
+			}
+			if (stale) {
+				const stCheck = tryLstat(safeLockPath);
+				if (stCheck && !stCheck.isSymbolicLink() && stCheck.isFile() && stCheck.dev === st.dev && stCheck.ino === st.ino) {
+					unlinkSafeInCcDir(ccDir, lockPath, {expectedDev: st.dev, expectedIno: st.ino});
+					fsyncDirBestEffort(realCc);
+					recovered = true;
+				}
+			}
+		} catch (inspectErr) {
+			if (inspectErr?.code === 'ENOENT') recovered = true;
+		}
+		if (recovered) continue;
+		if (Date.now() >= deadline) {
+			throw new Error(`timed out waiting for ${lockPath}`);
+		}
+		sleepSyncMs(25);
+	}
+
+	try {
+		return fn({lockPath: safeLockPath, nonce, startedAt});
+	} finally {
+		try {
+			assertCanonicalTargetInCcDir(ccDir, lockPath, {expectDir: false, allowMissingLeaf: true, label: PROVIDERS_LOCK});
+			const st = tryLstat(safeLockPath);
+			if (st && !st.isSymbolicLink() && st.isFile() && st.dev === lockDev && st.ino === lockIno) {
+				const parsed = parseProvidersLock(readFileSync(safeLockPath, 'utf8'));
+				if (parsed && parsed.nonce === nonce) {
+					unlinkSafeInCcDir(ccDir, lockPath, {expectedDev: lockDev, expectedIno: lockIno});
+					fsyncDirBestEffort(realCc);
+				}
+			}
+		} catch (_err) {
+			void _err;
+		}
+	}
+}
+
+function assertSafeProvidersJsonStat(providersPath, st) {
+	if (!st) return;
+	if (st.isSymbolicLink() || !st.isFile()) {
+		throw new Error(`${providersPath} must be a regular file`);
+	}
+	if (process.platform !== 'win32') {
+		if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+			throw new Error(`${providersPath} is not owned by the current user`);
+		}
+		if ((st.mode & 0o022) !== 0) {
+			throw new Error(`${providersPath} is group or world writable`);
+		}
+	}
+}
+
+export function editProvidersJsonCas(ccDir, compute, {maxAttempts = 5, onBeforeRename = null} = {}) {
+	return withProvidersJsonLock(ccDir, () => {
+		const providersPath = assertSafeDestinationPath(ccDir, 'providers.json', {allowSubdirs: false, expectDir: false, label: 'providers.json'});
+		for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+			const pre = assertCanonicalTargetInCcDir(ccDir, providersPath, {expectDir: false, allowMissingLeaf: true, label: 'providers.json'});
+			const st = pre.leafStat;
+			assertSafeProvidersJsonStat(providersPath, st);
+			const rawBefore = st ? readFileSync(pre.safeTarget, 'utf8') : null;
+			const hashBefore = rawBefore === null ? null : sha256Hex(rawBefore);
+			const mode = st ? st.mode & 0o777 : 0o600;
+
+			const plan = compute({raw: rawBefore, mode, providersPath});
+			if (!plan || plan.action === 'noop') return plan ?? {action: 'noop'};
+
+			if (plan.action === 'delete') {
+				if (typeof onBeforeRename === 'function') {
+					onBeforeRename({attempt, providersPath, hashBefore, action: 'delete'});
+				}
+				const post = assertCanonicalTargetInCcDir(ccDir, providersPath, {expectDir: false, allowMissingLeaf: true, label: 'providers.json'});
+				assertSafeProvidersJsonStat(providersPath, post.leafStat);
+				const rawCheck = post.leafStat ? readFileSync(post.safeTarget, 'utf8') : null;
+				const hashCheck = rawCheck === null ? null : sha256Hex(rawCheck);
+				if (hashCheck !== hashBefore) continue;
+				unlinkSafeInCcDir(ccDir, providersPath);
+				fsyncDirBestEffort(post.realParent);
+				return plan;
+			}
+
+			if (plan.action === 'write') {
+				const res = writeFileAtomic(providersPath, plan.text, plan.mode ?? mode, {
+					ccDir,
+					tmpPrefix: '.providers.json.cursor-',
+					beforeRename: ({safeDest}) => {
+						if (typeof onBeforeRename === 'function') {
+							onBeforeRename({attempt, providersPath, hashBefore, action: 'write'});
+						}
+						const stCheck = tryLstat(safeDest);
+						assertSafeProvidersJsonStat(providersPath, stCheck);
+						const rawCheck = stCheck ? readFileSync(safeDest, 'utf8') : null;
+						const hashCheck = rawCheck === null ? null : sha256Hex(rawCheck);
+						if (hashCheck !== hashBefore) {
+							return {abort: true};
+						}
+						return {abort: false};
+					},
+				});
+				if (!res.written) continue;
+				return plan;
+			}
+			return plan;
+		}
+		throw new Error(`concurrent modification detected on ${providersPath}; retry failed after ${maxAttempts} attempts`);
+	});
+}
+
+function isPidAlive(pid) {
+	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		return err?.code === 'EPERM';
+	}
+}
+
+function escapeRegExp(str) {
+	return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function matchesCursorProxyCommandLine(
+	cmd,
+	canonicalScript,
+	{mode = 'serve', expectedNonce = null, requireNonce = false} = {},
+) {
+	if (typeof cmd !== 'string' || typeof canonicalScript !== 'string' || canonicalScript.length === 0) {
+		return false;
+	}
+	const hasNode = /(?:^|\/|\\)node(?:\.exe)?(?:\s|$)/i.test(cmd);
+	if (!hasNode) return false;
+	const exactScriptRe = new RegExp(`(?:^|\\s+|['"])${escapeRegExp(canonicalScript)}(?:\\s+|['"]|$)`);
+	if (!exactScriptRe.test(cmd)) return false;
+
+	if (mode === 'serve') {
+		if (!/(?:^|\s)--serve(?:\s|$)/.test(cmd)) return false;
+	} else if (mode === 'ensure') {
+		if (!/(?:^|\s)--ensure(?:\s|$)/.test(cmd)) return false;
+	} else if (mode === 'any') {
+		if (!/(?:^|\s)(?:--serve|--ensure)(?:\s|$)/.test(cmd)) return false;
+	} else {
+		return false;
+	}
+
+	const nonceMatch = /(?:^|\s)--lock-nonce\s+([0-9a-f]{32})(?:\s|$)/.exec(cmd);
+	if (requireNonce) {
+		if (typeof expectedNonce !== 'string' || !CURSOR_LOCK_NONCE_RE.test(expectedNonce)) return false;
+		if (!nonceMatch || nonceMatch[1] !== expectedNonce) return false;
+	} else if (typeof expectedNonce === 'string' && CURSOR_LOCK_NONCE_RE.test(expectedNonce) && nonceMatch) {
+		if (nonceMatch[1] !== expectedNonce) return false;
+	}
+	return true;
+}
+
+function getCursorProxyScriptCandidates(ccDir) {
+	const ccStat = tryLstat(ccDir);
+	if (!ccStat || ccStat.isSymbolicLink() || !ccStat.isDirectory()) return null;
+	const scriptsDir = join(ccDir, 'scripts');
+	const scriptsStat = tryLstat(scriptsDir);
+	if (scriptsStat && (scriptsStat.isSymbolicLink() || !scriptsStat.isDirectory())) return null;
+	const rawScript = join(resolve(ccDir), 'scripts', 'cursor-proxy.mjs');
+	const scriptStat = tryLstat(rawScript);
+	if (scriptStat && (scriptStat.isSymbolicLink() || !scriptStat.isFile())) return null;
+	const realCc = realpathSync(ccDir);
+	const canonicalScript = join(realCc, 'scripts', 'cursor-proxy.mjs');
+	const candidates = [canonicalScript];
+	if (rawScript !== canonicalScript) {
+		candidates.push(rawScript);
+	}
+	return {realCc, canonicalScript, candidates};
+}
+
+function getPsProcessInfo(pid) {
+	if (!Number.isSafeInteger(pid) || pid <= 0 || process.platform === 'win32') return null;
+	try {
+		const out = execFileSync('ps', ['-p', String(pid), '-o', 'uid=,state=,command='], {
+			encoding: 'utf8',
+			stdio: ['ignore', 'pipe', 'ignore'],
+			timeout: 2000,
+		}).trim();
+		const match = /^(\d+)\s+(\S+)\s+(.+)$/.exec(out);
+		if (!match) return null;
+		if (match[2].startsWith('Z')) return null;
+		return {uid: Number(match[1]), command: match[3]};
+	} catch {
+		return null;
+	}
+}
+
+function isVerifiedCursorProxyPid(
+	pid,
+	ccDir,
+	{
+		mode = 'serve',
+		expectedNonce = null,
+		requireNonce = false,
+		platform = process.platform,
+		isPidAliveImpl = isPidAlive,
+		getProcessInfoImpl = getPsProcessInfo,
+	} = {},
+) {
+	if (!isPidAliveImpl(pid) || platform === 'win32') return false;
+	let scriptInfo;
+	try {
+		scriptInfo = getCursorProxyScriptCandidates(ccDir);
+	} catch {
+		return false;
+	}
+	if (!scriptInfo) return false;
+	const procInfo = getProcessInfoImpl(pid);
+	if (!procInfo) return false;
+	if (typeof process.getuid === 'function' && procInfo.uid !== process.getuid()) return false;
+	return scriptInfo.candidates.some(candidate =>
+		matchesCursorProxyCommandLine(procInfo.command, candidate, {mode, expectedNonce, requireNonce}),
+	);
+}
+
+export function isVerifiedCursorServePid(pid, ccDir, opts = {}) {
+	return isVerifiedCursorProxyPid(pid, ccDir, {...opts, mode: 'serve'});
+}
+
+function parseCursorProxyLock(text) {
+	const line = String(text ?? '').trim();
+	const m = /^pid=(\d+)\s+phase=(starting|serving)\s+nonce=([0-9a-f]{32})\s+startedAt=(\S+)$/.exec(line);
+	if (!m) return null;
+	const pid = Number(m[1]);
+	const startedAtMs = Date.parse(m[4]);
+	if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isFinite(startedAtMs)) return null;
+	return {pid, phase: m[2], nonce: m[3], startedAt: m[4], startedAtMs};
+}
+
+function findVerifiedCursorServePidsByNonce(ccDir, nonce, {platform = process.platform} = {}) {
+	if (platform === 'win32' || typeof nonce !== 'string' || !CURSOR_LOCK_NONCE_RE.test(nonce)) return [];
+	let scriptInfo;
+	try {
+		scriptInfo = getCursorProxyScriptCandidates(ccDir);
+	} catch {
+		return [];
+	}
+	if (!scriptInfo) return [];
+	const myUid = typeof process.getuid === 'function' ? process.getuid() : null;
+	try {
+		const out = execFileSync('ps', ['-eo', 'pid=,uid=,command='], {
+			encoding: 'utf8',
+			stdio: ['ignore', 'pipe', 'ignore'],
+			timeout: 2000,
+		});
+		const pids = [];
+		for (const rawLine of out.split(/\r?\n/)) {
+			const line = rawLine.trim();
+			if (!line) continue;
+			const m = /^(\d+)\s+(\d+)\s+(.+)$/.exec(line);
+			if (!m) continue;
+			const pid = Number(m[1]);
+			const uid = Number(m[2]);
+			const cmd = m[3];
+			if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) continue;
+			if (myUid !== null && uid !== myUid) continue;
+			if (
+				scriptInfo.candidates.some(candidate =>
+					matchesCursorProxyCommandLine(cmd, candidate, {mode: 'serve', expectedNonce: nonce, requireNonce: true}),
+				)
+			) {
+				pids.push(pid);
+			}
+		}
+		return pids;
+	} catch {
+		return [];
+	}
+}
+
+function sleepAsync(ms) {
+	return new Promise(resolveSleep => setTimeout(resolveSleep, ms));
+}
+
+async function waitPidExit(pid, timeoutMs, isPidAliveImpl = isPidAlive) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (!isPidAliveImpl(pid)) return true;
+		await sleepAsync(40);
+	}
+	return !isPidAliveImpl(pid);
+}
+
+function requestLoopbackShutdown({port, secret, timeoutMs = 3000}) {
+	return new Promise(resolveReq => {
+		const payload = JSON.stringify({mode: 'abort', timeoutMs: 5000});
+		let settled = false;
+		const finish = result => {
+			if (settled) return;
+			settled = true;
+			resolveReq(result);
+		};
+		const req = http.request(
+			{
+				hostname: '127.0.0.1',
+				family: 4,
+				port,
+				path: '/control/shutdown',
+				method: 'POST',
+				headers: {
+					host: `127.0.0.1:${port}`,
+					authorization: `Bearer ${secret}`,
+					accept: 'application/json',
+					'content-type': 'application/json',
+					'content-length': Buffer.byteLength(payload, 'utf8'),
+				},
+				timeout: timeoutMs,
+			},
+			res => {
+				res.resume();
+				res.on('end', () => {
+					const status = res.statusCode ?? 0;
+					finish({ok: status >= 200 && status < 300, status});
+				});
+			},
+		);
+		req.on('timeout', () => {
+			req.destroy();
+			finish({ok: false, status: 0, error: 'timeout'});
+		});
+		req.on('error', err => {
+			finish({ok: false, status: 0, error: err?.code ?? err?.message ?? 'request_error'});
+		});
+		req.write(payload);
+		req.end();
+	});
+}
+
+async function terminateVerifiedCursorPid(
+	pid,
+	ccDir,
+	{
+		mode = 'serve',
+		expectedNonce = null,
+		requireNonce = false,
+		label = 'Cursor daemon',
+		platform = process.platform,
+		isPidAliveImpl = isPidAlive,
+		getProcessInfoImpl = getPsProcessInfo,
+		killImpl = (targetPid, sig) => process.kill(targetPid, sig),
+		termWaitMs = 3000,
+		killWaitMs = 1000,
+	} = {},
+) {
+	if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid || !isPidAliveImpl(pid)) return;
+	if (platform === 'win32') {
+		throw new Error(`cannot verify or stop running ${label} pid ${pid} on Windows`);
+	}
+	const verifyOpts = {mode, expectedNonce, requireNonce, platform, isPidAliveImpl, getProcessInfoImpl};
+	if (!isVerifiedCursorProxyPid(pid, ccDir, verifyOpts)) return;
+	try {
+		killImpl(pid, 'SIGTERM');
+	} catch {
+		if (!isPidAliveImpl(pid)) return;
+	}
+	if (!(await waitPidExit(pid, termWaitMs, isPidAliveImpl)) && isVerifiedCursorProxyPid(pid, ccDir, verifyOpts)) {
+		try {
+			killImpl(pid, 'SIGKILL');
+		} catch (_err) {
+			void _err;
+		}
+		await waitPidExit(pid, killWaitMs, isPidAliveImpl);
+	}
+	if (isPidAliveImpl(pid) && isVerifiedCursorProxyPid(pid, ccDir, verifyOpts)) {
+		throw new Error(`failed to stop running ${label} pid ${pid}`);
+	}
+}
+
+export async function stopCursorDaemon(ccDir, opts, hooks = {}) {
+	if (opts?.dryRun) return;
+	const {
+		platform = process.platform,
+		isPidAliveImpl = isPidAlive,
+		getProcessInfoImpl = getPsProcessInfo,
+		findServePidsByNonceImpl = findVerifiedCursorServePidsByNonce,
+		killImpl = (pid, sig) => process.kill(pid, sig),
+		termWaitMs = 3000,
+		killWaitMs = 1000,
+	} = hooks;
+
+	const proxyJsonPath = assertSafeDestinationPath(ccDir, 'cursor-proxy.json', {allowSubdirs: false, expectDir: false, label: 'cursor-proxy.json'});
+	const proxyLockPath = assertSafeDestinationPath(ccDir, 'cursor-proxy.lock', {allowSubdirs: false, expectDir: false, label: 'cursor-proxy.lock'});
+
+	const inspectLock = () => {
+		const st = tryLstat(proxyLockPath);
+		if (!st) return null;
+		if (st.isSymbolicLink() || !st.isFile()) {
+			throw new Error(`${proxyLockPath} must be a regular file`);
+		}
+		if (platform !== 'win32' && typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+			return null;
+		}
+		let raw;
+		try {
+			raw = readFileSync(proxyLockPath, 'utf8');
+		} catch {
+			return null;
+		}
+		const parsed = parseCursorProxyLock(raw);
+		if (parsed) return {parsed, dev: st.dev, ino: st.ino};
+		const legacyMatch = /\bpid=(\d+)\b/.exec(raw);
+		if (legacyMatch) {
+			const pid = Number(legacyMatch[1]);
+			if (Number.isSafeInteger(pid) && pid > 0) {
+				return {parsed: {pid, phase: 'serving', nonce: null, startedAt: null, startedAtMs: null}, dev: st.dev, ino: st.ino};
+			}
+		}
+		return null;
+	};
+
+	const initialLock = inspectLock();
+	if (initialLock?.parsed?.phase === 'starting') {
+		const {pid: startingPid, nonce: startingNonce} = initialLock.parsed;
+		const childPids = new Set(findServePidsByNonceImpl(ccDir, startingNonce, {platform}));
+
+		unlinkSafeInCcDir(ccDir, proxyLockPath, {expectedDev: initialLock.dev, expectedIno: initialLock.ino});
+		const realCc = realpathSync(ccDir);
+		fsyncDirBestEffort(realCc);
+
+		for (const childPid of findServePidsByNonceImpl(ccDir, startingNonce, {platform})) {
+			childPids.add(childPid);
+		}
+
+		if (isPidAliveImpl(startingPid)) {
+			if (platform === 'win32') {
+				throw new Error(`cannot verify or stop starting Cursor process pid ${startingPid} on Windows`);
+			}
+			const isEnsureStarter = isVerifiedCursorProxyPid(startingPid, ccDir, {
+				mode: 'ensure',
+				platform,
+				isPidAliveImpl,
+				getProcessInfoImpl,
+			});
+			const isServeStarter = !isEnsureStarter && isVerifiedCursorProxyPid(startingPid, ccDir, {
+				mode: 'serve',
+				expectedNonce: startingNonce,
+				platform,
+				isPidAliveImpl,
+				getProcessInfoImpl,
+			});
+			if (isEnsureStarter || isServeStarter) {
+				await terminateVerifiedCursorPid(startingPid, ccDir, {
+					mode: isEnsureStarter ? 'ensure' : 'serve',
+					expectedNonce: isEnsureStarter ? null : startingNonce,
+					requireNonce: false,
+					label: 'Cursor starter',
+					platform,
+					isPidAliveImpl,
+					getProcessInfoImpl,
+					killImpl,
+					termWaitMs,
+					killWaitMs,
+				});
+			}
+		}
+
+		for (const childPid of findServePidsByNonceImpl(ccDir, startingNonce, {platform})) {
+			childPids.add(childPid);
+		}
+
+		for (const childPid of childPids) {
+			await terminateVerifiedCursorPid(childPid, ccDir, {
+				mode: 'serve',
+				expectedNonce: startingNonce,
+				requireNonce: true,
+				label: 'Cursor starting child daemon',
+				platform,
+				isPidAliveImpl,
+				getProcessInfoImpl,
+				killImpl,
+				termWaitMs,
+				killWaitMs,
+			});
+		}
+	}
+
+	let proxyCfg = null;
+	const proxyStat = tryLstat(proxyJsonPath);
+	if (proxyStat) {
+		assertExactOwnerOnlyFile(proxyJsonPath);
+		try {
+			const parsed = JSON.parse(readFileSync(proxyJsonPath, 'utf8'));
+			if (isObj(parsed)) proxyCfg = parsed;
+		} catch {
+			proxyCfg = null;
+		}
+	}
+
+	const currentLock = inspectLock();
+	const candidatePids = new Set();
+	if (Number.isSafeInteger(proxyCfg?.pid) && proxyCfg.pid > 0) candidatePids.add(proxyCfg.pid);
+	if (currentLock?.parsed?.pid) candidatePids.add(currentLock.parsed.pid);
+
+	let httpShutdownOk = false;
+	if (
+		proxyCfg &&
+		Number.isInteger(proxyCfg.port) &&
+		proxyCfg.port >= 1 &&
+		proxyCfg.port <= 65535 &&
+		typeof proxyCfg.secret === 'string' &&
+		CURSOR_SECRET_RE.test(proxyCfg.secret)
+	) {
+		const res = await requestLoopbackShutdown({port: proxyCfg.port, secret: proxyCfg.secret, timeoutMs: 3000});
+		httpShutdownOk = res.ok;
+		if (httpShutdownOk) {
+			for (const pid of candidatePids) {
+				await waitPidExit(pid, 5000, isPidAliveImpl);
+			}
+		}
+	}
+
+	for (const pid of candidatePids) {
+		if (!isPidAliveImpl(pid)) continue;
+		if (platform === 'win32') {
+			// Windows lacks POSIX ps identity verification: fail closed without clearing pid or deleting state.
+			throw new Error(`cannot verify or stop running Cursor daemon pid ${pid} on Windows after HTTP shutdown ${httpShutdownOk ? 'did not exit' : 'failed'}`);
+		}
+		await terminateVerifiedCursorPid(pid, ccDir, {
+			mode: 'serve',
+			label: 'Cursor daemon',
+			platform,
+			isPidAliveImpl,
+			getProcessInfoImpl,
+			killImpl,
+			termWaitMs,
+			killWaitMs,
+		});
+	}
+}
+
+export async function removeCursorPack(ccDir, rawManifest, opts, {onPhase, daemonHooks} = {}) {
+	if (opts?.scope !== 'global') return false;
+
+	const manifestCursor = isObj(rawManifest?.cursor)
+		? rawManifest.cursor
+		: rawManifest?.pending === true && isObj(rawManifest?.intended?.cursor)
+			? rawManifest.intended.cursor
+			: null;
+	const manifestOwns = manifestCursor?.providersEntry === CURSOR_ENTRY;
+	if (!manifestOwns) return false;
+
+	const allowedFiles = new Set(CURSOR_FILES);
+	const filesToRemove = Array.isArray(manifestCursor?.files)
+		? manifestCursor.files.filter(f => allowedFiles.has(f))
+		: CURSOR_FILES;
+	for (const rel of filesToRemove) {
+		assertSafeDestinationPath(ccDir, rel, {allowSubdirs: true, label: `cursor file ${rel}`});
+	}
+	const allowedDirs = new Set(CURSOR_DIRS);
+	const dirsToRemove = Array.isArray(manifestCursor?.dirs)
+		? manifestCursor.dirs.filter(d => allowedDirs.has(d))
+		: CURSOR_DIRS;
+	for (const relDir of dirsToRemove) {
+		assertSafeDestinationPath(ccDir, relDir, {allowSubdirs: true, expectDir: true, label: `cursor dir ${relDir}`});
+	}
+	const providersPath = assertSafeDestinationPath(ccDir, 'providers.json', {allowSubdirs: false, expectDir: false, label: 'providers.json'});
+	const providersStatPre = tryLstat(providersPath);
+	if (providersStatPre && providersStatPre.isFile()) {
+		const rawPre = readFileSync(providersPath, 'utf8');
+		inspectProvidersAst(rawPre);
+	}
+
+	await stopCursorDaemon(ccDir, opts, daemonHooks);
+	onPhase?.('after-daemon-stop');
+
+	for (const rel of filesToRemove) {
+		const target = assertSafeDestinationPath(ccDir, rel, {allowSubdirs: true, label: `cursor file ${rel}`});
+		const st = tryLstat(target);
+		if (!st) continue;
+		if (opts.dryRun) info(`  remove ${target}`);
+		else rmSafeInCcDir(ccDir, target, {recursive: false, force: true});
+	}
+	onPhase?.('after-cursor-files-removed');
+
+	for (const relDir of dirsToRemove) {
+		const dirPath = assertSafeDestinationPath(ccDir, relDir, {allowSubdirs: true, expectDir: true, label: `cursor dir ${relDir}`});
+		const st = tryLstat(dirPath);
+		if (!st || st.isSymbolicLink() || !st.isDirectory()) continue;
+		if (opts.dryRun) info(`  remove ${dirPath}`);
+		else rmSafeInCcDir(ccDir, dirPath, {recursive: true, force: true});
+	}
+	onPhase?.('after-cursor-dirs-removed');
+
+	if (tryLstat(providersPath)) {
+		if (opts.dryRun) {
+			const raw = readFileSync(providersPath, 'utf8');
+			const edit = removeProviderCursorLossless(raw);
+			if (edit.deleteFile) info(`  remove ${providersPath}`);
+			else if (edit.changed) info(`  update ${providersPath} (remove provider.cursor)`);
+		} else {
+			editProvidersJsonCas(ccDir, ({raw, mode}) => {
+				if (raw === null) return {action: 'noop'};
+				const {cm} = inspectProvidersAst(raw);
+				if (!cm) return {action: 'noop'};
+				const cur = JSON.parse(raw.slice(cm.valueStart, cm.valueEnd));
+				const markerOwns = isObj(cur) && cur.apiKey === CURSOR_API_KEY;
+				if (!manifestOwns && !markerOwns) {
+					warn('providers.json contains provider.cursor not owned by proflow — preserving it untouched');
+					return {action: 'noop'};
+				}
+				const edit = removeProviderCursorLossless(raw);
+				if (edit.deleteFile) return {action: 'delete'};
+				if (edit.changed) return {action: 'write', text: edit.text, mode};
+				return {action: 'noop'};
+			});
+		}
+	}
+	onPhase?.('after-providers-removed');
+
+	reconcileStaleCursorTmpFiles(ccDir, opts);
+	pruneEmpty(ccDir, ['mods', 'scripts'], opts.dryRun);
+	return true;
+}
+
+function validateCursorModuleDir(srcDir) {
+	const st = tryLstat(srcDir);
+	if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+		return `cursor script directory missing or invalid: ${srcDir}`;
+	}
+	let files;
+	try {
+		files = listFilesRecursive(srcDir);
+	} catch (err) {
+		return `cursor script directory invalid: ${err.message}`;
+	}
+	const actual = files.map(f => f.rel.replace(/\\/g, '/')).sort();
+	const expected = [...CURSOR_PROXY_MODULES];
+	const actualSet = new Set(actual);
+	const expectedSet = new Set(expected);
+	const missing = expected.filter(name => !actualSet.has(name));
+	const unexpected = actual.filter(name => !expectedSet.has(name));
+	if (missing.length > 0 || unexpected.length > 0) {
+		const parts = [];
+		if (missing.length > 0) parts.push(`missing: ${missing.join(', ')}`);
+		if (unexpected.length > 0) parts.push(`unexpected: ${unexpected.join(', ')}`);
+		return `cursor script directory ${srcDir} does not match canonical 13-module set (${parts.join('; ')})`;
+	}
+	return null;
+}
+
+function preflightCursor(ccDir, modEntry, opts) {
+	const err = msg => ({problems: [msg], state: null});
+	if (opts.scope !== 'global') return err('cursor is a global-only mod; run proflow install --global --mod cursor');
+	if (!existsSync(modEntry.src)) return err(`cursor mod source is missing: ${modEntry.src}`);
+	for (const s of modEntry.scripts) if (!existsSync(s.src)) return err(`cursor script missing: ${s.src}`);
+	for (const d of modEntry.scriptDirs) {
+		const modErr = validateCursorModuleDir(d.src);
+		if (modErr) return err(modErr);
+	}
+
+	try {
+		assertSafeDestinationPath(ccDir, MANIFEST, {allowSubdirs: false, expectDir: false, label: MANIFEST});
+		assertSafeDestinationPath(ccDir, 'mods/cursor.ts', {allowSubdirs: true, expectDir: false, label: 'mods/cursor.ts'});
+		assertSafeDestinationPath(ccDir, 'scripts/cursor-proxy.mjs', {allowSubdirs: true, expectDir: false, label: 'scripts/cursor-proxy.mjs'});
+		assertSafeDestinationPath(ccDir, 'scripts/cursor-proxy', {allowSubdirs: true, expectDir: true, label: 'scripts/cursor-proxy'});
+		for (const moduleFile of CURSOR_PROXY_MODULES) {
+			assertSafeDestinationPath(ccDir, `scripts/cursor-proxy/${moduleFile}`, {allowSubdirs: true, expectDir: false, label: `scripts/cursor-proxy/${moduleFile}`});
+		}
+		assertSafeDestinationPath(ccDir, 'cursor-proxy.json', {allowSubdirs: false, expectDir: false, label: 'cursor-proxy.json'});
+		assertSafeDestinationPath(ccDir, 'cursor-proxy.lock', {allowSubdirs: false, expectDir: false, label: 'cursor-proxy.lock'});
+		assertSafeDestinationPath(ccDir, 'providers.json', {allowSubdirs: false, expectDir: false, label: 'providers.json'});
+		assertSafeDestinationPath(ccDir, PROVIDERS_LOCK, {allowSubdirs: false, expectDir: false, label: PROVIDERS_LOCK});
+	} catch (e) {
+		return err(e.message);
+	}
+
+	let prev = null;
+	const manifestFile = join(ccDir, MANIFEST);
+	if (tryLstat(manifestFile)) {
+		try { prev = JSON.parse(readFileSync(manifestFile, 'utf8')); }
+		catch { return err(`${manifestFile} contains malformed JSON`); }
+	}
+	const manifestOwns =
+		prev?.cursor?.providersEntry === CURSOR_ENTRY ||
+		(prev?.pending === true && prev?.intended?.cursor?.providersEntry === CURSOR_ENTRY);
+
+	const proxyJsonPath = join(ccDir, 'cursor-proxy.json');
+	let proxyExists = false;
+	let proxyConfig;
+	if (tryLstat(proxyJsonPath)) {
+		try {
+			assertExactOwnerOnlyFile(proxyJsonPath);
+		} catch (e) {
+			return err(e.message);
+		}
+		try { proxyConfig = JSON.parse(readFileSync(proxyJsonPath, 'utf8')); }
+		catch { return err(`${proxyJsonPath} contains malformed JSON`); }
+		if (!isObj(proxyConfig)) return err(`${proxyJsonPath} must be a JSON object`);
+		if (proxyConfig.schemaVersion !== 1) return err(`unsupported cursor-proxy.json schemaVersion (${proxyConfig.schemaVersion})`);
+		if (!Number.isInteger(proxyConfig.port) || proxyConfig.port < 1 || proxyConfig.port > 65535) return err(`${proxyJsonPath} has an invalid port`);
+		if (typeof proxyConfig.secret !== 'string' || !CURSOR_SECRET_RE.test(proxyConfig.secret)) return err(`${proxyJsonPath} has an invalid secret`);
+		if (proxyConfig.pid !== null && (!Number.isSafeInteger(proxyConfig.pid) || proxyConfig.pid <= 0)) return err(`${proxyJsonPath} has an invalid pid`);
+		if (proxyConfig.startedAt !== null && typeof proxyConfig.startedAt !== 'string') return err(`${proxyJsonPath} has an invalid startedAt`);
+		if (proxyConfig.idleTimeoutMs !== undefined && (!Number.isSafeInteger(proxyConfig.idleTimeoutMs) || proxyConfig.idleTimeoutMs <= 0)) {
+			return err(`${proxyJsonPath} has an invalid idleTimeoutMs`);
+		}
+		proxyExists = true;
+	} else {
+		const secret = randomBytes(32).toString('hex');
+		proxyConfig = {schemaVersion: 1, port: CURSOR_PORT, pid: null, secret, startedAt: null, idleTimeoutMs: CURSOR_IDLE_MS};
+	}
+
+	const providersPath = join(ccDir, 'providers.json');
+	let providersRaw = null;
+	let providersMode = 0o600;
+	let existingModels = {};
+	let markerOwns = false;
+	if (tryLstat(providersPath)) {
+		const st = lstatSync(providersPath);
+		if (!st.isFile()) return err(`${providersPath} must be a regular file`);
+		if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return err(`${providersPath} is not owned by the current user`);
+		if ((st.mode & 0o022) !== 0) return err(`${providersPath} is group or world writable`);
+		providersMode = st.mode & 0o777;
+		providersRaw = readFileSync(providersPath, 'utf8');
+		let parsed;
+		let astInfo;
+		try {
+			parsed = JSON.parse(providersRaw);
+			astInfo = inspectProvidersAst(providersRaw);
+		} catch (e) {
+			return err(`${providersPath} is invalid: ${e.message}`);
+		}
+		if (!isObj(parsed)) return err(`${providersPath} root must be a JSON object`);
+		if (parsed.provider !== undefined && !isObj(parsed.provider)) return err(`${providersPath} "provider" must be an object`);
+		if (astInfo.cm) {
+			const cur = JSON.parse(providersRaw.slice(astInfo.cm.valueStart, astInfo.cm.valueEnd));
+			markerOwns = isObj(cur) && cur.apiKey === CURSOR_API_KEY;
+			if (!manifestOwns && !markerOwns) {
+				return err('providers.json already contains provider.cursor that is not owned by proflow; rename or remove that entry, then retry');
+			}
+			if (isObj(cur) && isObj(cur.models)) existingModels = cur.models;
+		}
+	}
+
+	if (!manifestOwns && !markerOwns) {
+		for (const target of [modEntry.dest, ...modEntry.scripts.map(s => s.dest), ...modEntry.scriptDirs.map(d => d.dest)]) {
+			if (tryLstat(target)) return err(`${target} already exists and is not owned by proflow`);
+		}
+	}
+
+	const providerEntry = {
+		name: 'Cursor',
+		api: 'anthropic-messages',
+		baseURL: `http://127.0.0.1:${proxyConfig.port}`,
+		apiKey: CURSOR_API_KEY,
+		models: existingModels,
+	};
+	try { upsertProviderCursorLossless(providersRaw, providerEntry); }
+	catch (e) { return err(`failed to plan providers.json update: ${e.message}`); }
+
+	return {
+		problems: [],
+		state: {
+			proxyJsonPath,
+			proxyExists,
+			proxyConfig,
+			providersPath,
+			providersMode,
+			providerEntry,
+			hadPriorOwnership: manifestOwns || markerOwns,
+			ownership: {files: [...CURSOR_FILES], dirs: [...CURSOR_DIRS], providersEntry: CURSOR_ENTRY},
+		},
+	};
+}
+
 // ── Manifest ──────────────────────────────────────────────────────────────────
 
 function readManifest(ccDir) {
 	try {
-		return JSON.parse(readFileSync(join(ccDir, MANIFEST), 'utf8'));
+		const file = join(ccDir, MANIFEST);
+		const st = tryLstat(file);
+		if (!st || st.isSymbolicLink() || !st.isFile()) return null;
+		return JSON.parse(readFileSync(file, 'utf8'));
 	} catch {
 		return null;
 	}
@@ -242,9 +2002,33 @@ export function buildPlan(opts, selection) {
 	}
 
 	for (const name of selection.mods) {
-		const mod = findPackage(MODS[name].pkg, 'mods');
-		if (!mod) plan.problems.push(`mod "${name}" was not found next to the installer`);
-		else (plan.modFiles ??= []).push({name, src: join(mod, MODS[name].file), dest: join(ccDir, 'mods', basename(MODS[name].file))});
+		const spec = MODS[name];
+		if (!spec) {
+			plan.problems.push(`unknown mod "${name}"`);
+			continue;
+		}
+		if (spec.globalOnly && opts.scope !== 'global') {
+			plan.problems.push(`${name} is a global-only mod; run proflow install --global --mod ${name}`);
+			continue;
+		}
+		const mod = findPackage(spec.pkg, 'mods');
+		if (!mod) {
+			plan.problems.push(`mod "${name}" was not found next to the installer`);
+			continue;
+		}
+		const modEntry = {
+			name,
+			src: join(mod, spec.file),
+			dest: join(ccDir, 'mods', basename(spec.file)),
+			scripts: (spec.scripts ?? []).map(rel => ({rel, src: join(mod, rel), dest: join(ccDir, rel)})),
+			scriptDirs: (spec.scriptDirs ?? []).map(rel => ({rel, src: join(mod, rel), dest: join(ccDir, rel)})),
+		};
+		(plan.modFiles ??= []).push(modEntry);
+		if (name === 'cursor') {
+			const pre = preflightCursor(ccDir, modEntry, opts);
+			plan.problems.push(...pre.problems);
+			if (pre.state) plan.cursor = pre.state;
+		}
 	}
 
 	// The profile launcher is a separate published package with its own `bin`
@@ -342,7 +2126,7 @@ function removeHookEntries(file, commands, dryRun) {
 	if (!dryRun) writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
 }
 
-export function applyPlan(plan, opts, {onStep} = {}) {
+export function applyPlan(plan, opts, {onStep, onPhase} = {}) {
 	const prev = readManifest(plan.ccDir);
 	const owned = {
 		skills: new Set([...(prev?.skills ?? []), ...(prev?.magento2?.skills ?? [])]),
@@ -371,11 +2155,19 @@ export function applyPlan(plan, opts, {onStep} = {}) {
 			else if (step.key === 'mod') intended.mods = names;
 			else if (intended[step.key]) intended[step.key] = names.map(name => name.replace(/\.md$/, ''));
 		}
-		mkdirSync(plan.ccDir, {recursive: true});
-		writeFileSync(
+		if (plan.cursor) intended.cursor = plan.cursor.ownership;
+		if (plan.cursor) {
+			assertSafeDestinationPath(plan.ccDir, MANIFEST, {allowSubdirs: false, expectDir: false, label: MANIFEST});
+			reconcileStaleCursorTmpFiles(plan.ccDir, opts);
+		}
+		mkdirSafeInCcDir(plan.ccDir, plan.ccDir);
+		writeFileAtomic(
 			join(plan.ccDir, MANIFEST),
 			`${JSON.stringify({name: 'proflow', version: VERSION, scope: opts.scope, pending: true, intended}, null, 2)}\n`,
+			0o644,
+			{ccDir: plan.ccDir},
 		);
+		onPhase?.('after-pending-manifest');
 	}
 
 	for (const step of plan.steps) {
@@ -469,8 +2261,87 @@ export function applyPlan(plan, opts, {onStep} = {}) {
 
 	for (const file of plan.modFiles ?? []) {
 		onStep?.(`mod ${file.name}`);
-		copyFileInto(file.src, file.dest, opts.dryRun);
+		const isCursor = file.name === 'cursor';
+		if (!opts.dryRun) {
+			if (isCursor) assertSafeDestinationPath(plan.ccDir, `mods/${basename(file.dest)}`, {allowSubdirs: true, expectDir: false});
+			copyFileAtomic(file.src, file.dest, 0o644, {ccDir: plan.ccDir, ...(isCursor ? {tmpPrefix: '.cursor-mod-'} : {})});
+		}
 		result.mods.push(basename(file.dest));
+		for (const script of file.scripts ?? []) {
+			if (!opts.dryRun) {
+				if (isCursor) assertSafeDestinationPath(plan.ccDir, script.rel, {allowSubdirs: true, expectDir: false});
+				copyFileAtomic(script.src, script.dest, 0o644, {ccDir: plan.ccDir, ...(isCursor ? {tmpPrefix: '.cursor-script-'} : {})});
+			}
+			const scriptName = basename(script.dest);
+			if (!result.scripts.includes(scriptName)) result.scripts.push(scriptName);
+		}
+		for (const dir of file.scriptDirs ?? []) {
+			if (opts.dryRun) continue;
+			if (isCursor) assertSafeDestinationPath(plan.ccDir, dir.rel, {allowSubdirs: true, expectDir: true});
+			mkdirSafeInCcDir(plan.ccDir, dir.dest, 0o755);
+			const files = listFilesRecursive(dir.src);
+			for (const item of files) {
+				const targetRel = join(dir.rel, item.rel);
+				const target = isCursor
+					? assertSafeDestinationPath(plan.ccDir, targetRel, {allowSubdirs: true, expectDir: false})
+					: join(dir.dest, item.rel);
+				mkdirSafeInCcDir(plan.ccDir, dirname(target), 0o755);
+				copyFileAtomic(item.src, target, 0o644, {ccDir: plan.ccDir, ...(isCursor ? {tmpPrefix: '.cursor-mod-'} : {})});
+			}
+			for (const item of files) {
+				const target = join(dir.dest, item.rel);
+				if (!existsSync(target) || !readFileSync(target).equals(readFileSync(item.src))) {
+					throw new Error(`verification failed for copied module: ${target}`);
+				}
+			}
+		}
+		if (!opts.dryRun && isCursor) {
+			for (const pair of [[file.src, file.dest], ...(file.scripts ?? []).map(s => [s.src, s.dest])]) {
+				if (!existsSync(pair[1]) || !readFileSync(pair[1]).equals(readFileSync(pair[0]))) {
+					throw new Error(`verification failed for copied file: ${pair[1]}`);
+				}
+			}
+			onPhase?.('after-cursor-files');
+		}
+	}
+
+	if (plan.cursor && !opts.dryRun) {
+		onStep?.('cursor provider');
+		assertSafeDestinationPath(plan.ccDir, 'cursor-proxy.json', {allowSubdirs: false, expectDir: false});
+		if (!plan.cursor.proxyExists) {
+			writeFileAtomic(
+				plan.cursor.proxyJsonPath,
+				`${JSON.stringify(plan.cursor.proxyConfig, null, 2)}\n`,
+				0o600,
+				{
+					ccDir: plan.ccDir,
+					tmpPrefix: '.cursor-proxy.json.',
+					...(opts.platform !== undefined ? {platform: opts.platform} : {}),
+					...(opts.applyWindowsAcl !== undefined ? {applyWindowsAcl: opts.applyWindowsAcl} : {}),
+					...(opts.checkWindowsAcl !== undefined ? {checkWindowsAcl: opts.checkWindowsAcl} : {}),
+				},
+			);
+		}
+		onPhase?.('after-proxy-json');
+		editProvidersJsonCas(plan.ccDir, ({raw, mode}) => {
+			let liveModels = plan.cursor.providerEntry.models ?? {};
+			if (raw !== null) {
+				const astInfo = inspectProvidersAst(raw);
+				if (astInfo.cm) {
+					const cur = JSON.parse(raw.slice(astInfo.cm.valueStart, astInfo.cm.valueEnd));
+					const markerOwns = isObj(cur) && cur.apiKey === CURSOR_API_KEY;
+					if (!plan.cursor.hadPriorOwnership && !markerOwns) {
+						throw new Error('providers.json already contains provider.cursor that is not owned by proflow; rename or remove that entry, then retry');
+					}
+					if (isObj(cur) && isObj(cur.models)) liveModels = cur.models;
+				}
+			}
+			const nextEntry = {...plan.cursor.providerEntry, models: liveModels};
+			const nextRaw = upsertProviderCursorLossless(raw, nextEntry);
+			if (raw !== null && nextRaw === raw) return {action: 'noop'};
+			return {action: 'write', text: nextRaw, mode: raw === null ? plan.cursor.providersMode : mode};
+		});
+		onPhase?.('after-providers-json');
 	}
 
 	// The guard config template is written only when the scope has no config yet.
@@ -481,7 +2352,7 @@ export function applyPlan(plan, opts, {onStep} = {}) {
 	}
 
 	if (!opts.dryRun) {
-		writeFileSync(
+		writeFileAtomic(
 			join(plan.ccDir, MANIFEST),
 			`${JSON.stringify(
 				{
@@ -499,10 +2370,13 @@ export function applyPlan(plan, opts, {onStep} = {}) {
 					scripts: result.scripts,
 					magento2: result.magento2,
 					config: result.config,
+					...(plan.cursor ? {cursor: plan.cursor.ownership} : {}),
 				},
 				null,
 				2,
 			)}\n`,
+			0o644,
+			{ccDir: plan.ccDir},
 		);
 	}
 	return result;
@@ -510,17 +2384,33 @@ export function applyPlan(plan, opts, {onStep} = {}) {
 
 // ── Commands ──────────────────────────────────────────────────────────────────
 
-function install(opts, selection) {
+async function install(opts, selection) {
+	const blockedMod = findGlobalOnlyConflict(opts, selection.mods);
+	if (blockedMod) {
+		fail(`${blockedMod} is a global-only mod; run proflow install --global --mod ${blockedMod}`);
+		return;
+	}
 	const plan = buildPlan(opts, selection);
-	for (const name of removeObserved(scopeDir(opts), selection, opts)) info(`  remove ${name}`);
 	if (plan.problems.length > 0) {
 		for (const problem of plan.problems) fail(problem);
+		return;
+	}
+	try {
+		for (const name of await removeObserved(scopeDir(opts), selection, opts)) info(`  remove ${name}`);
+	} catch (err) {
+		fail(err.message);
 		return;
 	}
 	const where = scopeLabel(opts, plan.ccDir);
 	info(`${opts.dryRun ? 'Planning' : 'Installing'} proflow ${VERSION} (${opts.scope}) → ${where}`);
 	info(`${A.dim}payload ${plan.content}${A.reset}`);
-	const result = applyPlan(plan, opts, {onStep: title => info(`  ${title}`)});
+	let result;
+	try {
+		result = applyPlan(plan, opts, {onStep: title => info(`  ${title}`)});
+	} catch (err) {
+		fail(err.message);
+		return;
+	}
 	for (const name of result.skipped) warn(`${name} already exists and was not installed by proflow — skipping (use --force)`);
 	info('');
 	if (opts.dryRun) return info(`${A.yellow}Dry run — nothing written.${A.reset}`);
@@ -531,16 +2421,26 @@ function install(opts, selection) {
 	info(`\nNext: restart Command Code (or run /reload).`);
 }
 
-function uninstall(opts) {
-	// The rate snapshot is generated, not copied, so it is not in the manifest.
-	try {
-		if (!opts.dryRun) rmSync(join(scopeDir(opts), 'rates.json'), {force: true});
-	} catch {
-		// nothing to remove, or not removable — never fail an uninstall over it
+async function uninstall(opts) {
+	const ccDir = scopeDir(opts);
+	const manifestFile = join(ccDir, MANIFEST);
+	const manifestStat = tryLstat(manifestFile);
+	if (manifestStat?.isSymbolicLink()) {
+		fail(`refusing symlinked manifest: ${manifestFile}`);
+		return;
 	}
 
-	const ccDir = scopeDir(opts);
-	let manifest = readManifest(ccDir);
+	const rawManifest = readManifest(ccDir);
+	if (rawManifest) {
+		try {
+			validateManifestForUninstall(ccDir, rawManifest);
+		} catch (err) {
+			fail(`unsafe manifest in ${manifestFile}: ${err.message}`);
+			return;
+		}
+	}
+
+	let manifest = rawManifest;
 	// With no manifest — or one recording an install that never finished — ownership falls back to the
 	// names the payload carries: what proflow would have placed in this scope. Without that fallback an
 	// interrupted install is unreachable from the wizard, and no user should have to know a flag to
@@ -557,6 +2457,7 @@ function uninstall(opts) {
 		};
 		const bare = dir => names(dir).map(n => n.replace(/\.md$/, ''));
 		manifest = {
+			scope: opts.scope,
 			commands: bare('commands'),
 			references: bare('references'),
 			skills: names('skills'),
@@ -565,56 +2466,89 @@ function uninstall(opts) {
 			mods: names('mods'),
 		};
 	}
-	// The calendar and its script are machine-local: every scope reads the same file, so only a
-	// global uninstall touches them. A project uninstall leaving them is the point — otherwise
-	// removing one project would silently degrade every other one to window ∪ weekend.
-	if (manifest.scope === 'global') {
+
+	try {
+		validateManifestForUninstall(ccDir, manifest);
+	} catch (err) {
+		fail(`unsafe uninstall target in ${ccDir}: ${err.message}`);
+		return;
+	}
+
+	if (opts.scope === 'global') {
+		try {
+			await removeCursorPack(ccDir, rawManifest, opts);
+			reconcileStaleCursorTmpFiles(ccDir, opts);
+		} catch (err) {
+			fail(err.message);
+			return;
+		}
 		for (const name of [...(manifest.scripts ?? []), 'holidays.mjs']) {
 			try {
-				if (!opts.dryRun) rmSync(join(scopeDir(opts), 'scripts', name), {force: true});
+				const scriptTarget = assertSafeDestinationPath(ccDir, join('scripts', name), {allowSubdirs: true, label: 'script'});
+				if (!opts.dryRun) rmSafeInCcDir(ccDir, scriptTarget, {recursive: false, force: true});
 			} catch {
 				// already gone
 			}
 		}
 		try {
-			if (!opts.dryRun) rmSync(join(scopeDir(opts), 'holidays-cn.json'), {force: true});
+			const holidayTarget = assertSafeDestinationPath(ccDir, 'holidays-cn.json', {allowSubdirs: false, label: 'holidays-cn.json'});
+			if (!opts.dryRun) rmSafeInCcDir(ccDir, holidayTarget, {recursive: false, force: true});
 		} catch {
 			// nothing to remove
 		}
 	}
-	const remove = path => {
-		if (opts.dryRun) return info(`  remove ${path}`);
-		rmSync(path, {recursive: true, force: true});
+
+	try {
+		const ratesTarget = assertSafeDestinationPath(ccDir, 'rates.json', {allowSubdirs: false, label: 'rates.json'});
+		if (!opts.dryRun) rmSafeInCcDir(ccDir, ratesTarget, {recursive: false, force: true});
+	} catch (_err) {
+		void _err;
+	}
+
+	const removeRel = rel => {
+		const target = assertSafeDestinationPath(ccDir, rel, {allowSubdirs: true, label: rel});
+		if (opts.dryRun) return info(`  remove ${target}`);
+		rmSafeInCcDir(ccDir, target, {recursive: true, force: true});
 	};
-	for (const name of manifest.commands ?? []) remove(join(ccDir, 'commands', `${name}.md`));
-	for (const name of manifest.references ?? []) remove(join(ccDir, 'references', `${name}.md`));
-	for (const name of manifest.skills ?? []) remove(join(ccDir, 'skills', name));
-	for (const name of manifest.agents ?? []) remove(join(ccDir, 'agents', `${name}.md`));
-	for (const name of manifest.mods ?? []) remove(join(ccDir, 'mods', name));
-	for (const name of manifest.docs ?? ['agents.md']) remove(join(ccDir, 'docs', name));
+	for (const name of manifest.commands ?? []) removeRel(join('commands', `${name}.md`));
+	for (const name of manifest.references ?? []) removeRel(join('references', `${name}.md`));
+	for (const name of manifest.skills ?? []) removeRel(join('skills', name));
+	for (const name of manifest.agents ?? []) removeRel(join('agents', `${name}.md`));
+	for (const name of manifest.mods ?? []) removeRel(join('mods', name));
+	for (const name of manifest.docs ?? ['agents.md']) removeRel(join('docs', name));
 	const m2 = manifest.magento2;
 	if (m2) {
-		for (const name of m2.skills ?? []) remove(join(ccDir, 'skills', name));
-		for (const name of m2.commands ?? []) remove(join(ccDir, 'commands', `${name}.md`));
-		for (const name of m2.agents ?? []) remove(join(ccDir, 'agents', `${name}.md`));
-		const settingsFile = join(ccDir, 'settings.json');
+		for (const name of m2.skills ?? []) removeRel(join('skills', name));
+		for (const name of m2.commands ?? []) removeRel(join('commands', `${name}.md`));
+		for (const name of m2.agents ?? []) removeRel(join('agents', `${name}.md`));
+		const settingsFile = assertSafeDestinationPath(ccDir, 'settings.json', {allowSubdirs: false, label: 'settings.json'});
 		removeHookEntries(settingsFile, m2.hooks ?? [], opts.dryRun);
 		removeEmptySettings(settingsFile, opts.dryRun);
-		remove(join(ccDir, 'hooks', 'm2'));
+		removeRel(join('hooks', 'm2'));
 	}
-	if (manifest.config) remove(join(ccDir, manifest.config));
-	if (!opts.dryRun) rmSync(join(ccDir, MANIFEST), {force: true});
-	pruneEmpty(ccDir, ['commands', 'references', 'docs', 'skills', 'agents', 'mods', 'hooks'], opts.dryRun);
+	if (manifest.config) removeRel(manifest.config);
+	if (!opts.dryRun) {
+		const safeManifest = assertSafeDestinationPath(ccDir, MANIFEST, {allowSubdirs: false, label: MANIFEST});
+		rmSafeInCcDir(ccDir, safeManifest, {recursive: false, force: true});
+	}
+	pruneEmpty(ccDir, ['commands', 'references', 'docs', 'skills', 'agents', 'mods', 'scripts', 'hooks'], opts.dryRun);
 	ok(`proflow uninstalled from ${ccDir}`);
 }
 
 function pruneEmpty(ccDir, dirs, dryRun) {
 	if (dryRun) return;
+	const ccStat = tryLstat(ccDir);
+	if (!ccStat || ccStat.isSymbolicLink() || !ccStat.isDirectory()) return;
+	const realCc = realpathSync(ccDir);
 	for (const dir of dirs) {
 		const path = join(ccDir, dir);
 		try {
-			if (existsSync(path) && statSync(path).isDirectory() && readdirSync(path).length === 0) {
-				rmSync(path, {recursive: true, force: true});
+			const st = tryLstat(path);
+			if (st && !st.isSymbolicLink() && st.isDirectory()) {
+				const realDir = realpathSync(path);
+				if (isWithinRealDir(realCc, realDir) && readdirSync(realDir).length === 0) {
+					rmSafeInCcDir(ccDir, path, {recursive: true, force: true});
+				}
 			}
 		} catch {
 			// best effort
@@ -678,15 +2612,11 @@ async function wizard(opts) {
 	const ccDir = scopeDir(opts);
 	const prev = readManifest(ccDir);
 	// The pre-selection comes from what this scope holds; flags, when given, win.
-	const observed = detectInstalled(ccDir);
+	const observed = detectInstalled(ccDir, {scope: opts.scope});
 	const flagPacks =
 		opts.mods !== undefined || opts.magento2 !== undefined
 			? [...(opts.magento2 ? ['magento2'] : []), ...(opts.mods ?? [])]
 			: null;
-	const detected = flagPacks ?? [
-		...(observed.packs.magento2 ? ['magento2'] : []),
-		...observed.packs.mods,
-	];
 	p.intro(`proflow ${VERSION} — Command Code setup`);
 
 	if (observed.core) {
@@ -699,7 +2629,7 @@ async function wizard(opts) {
 					? `proflow is already installed in ${scopeLabel(opts, ccDir)}.`
 					: `proflow content is present in ${scopeLabel(opts, ccDir)}, but no manifest records it — ` +
 						'an install that did not finish. Re-installing adopts it.',
-		initialValue: 'reconfigure',
+				initialValue: 'reconfigure',
 				options: [
 					{value: 'reconfigure', label: 'Reconfigure', hint: 'add or remove packs, change what is installed'},
 					{value: 'status', label: 'Status', hint: 'show what is installed'},
@@ -714,7 +2644,7 @@ async function wizard(opts) {
 		if (action === 'uninstall') {
 			const go = guard(await p.confirm({message: 'Remove proflow from this scope?', initialValue: false}));
 			if (!go) return p.outro('Nothing changed.');
-			uninstall(opts);
+			await uninstall(opts);
 			return p.outro('Done.');
 		}
 	}
@@ -734,34 +2664,37 @@ async function wizard(opts) {
 						{value: 'global', label: 'Global', hint: '~/.commandcode — all projects'},
 					],
 				}),
-			packs: () =>
-				p.multiselect({
-				message:
-					detected.length > 0
-						? 'Optional packs (detected from this installation)'
-						: 'Optional packs',
-				initialValue: detected,
+			packs: ({results}) => {
+				const chosen = results.scope ?? opts.scope;
+				const seen = detectInstalled(scopeDir({...opts, scope: chosen}), {scope: chosen});
+				const found = flagPacks ?? [...(seen.packs.magento2 ? ['magento2'] : []), ...seen.packs.mods];
+				const initial = chosen === 'global' ? found : found.filter(v => !MODS[v]?.globalOnly);
+				return p.multiselect({
+					message: initial.length > 0 ? 'Optional packs (detected from this installation)' : 'Optional packs',
+					initialValue: initial,
 					required: false,
 					options: [
 						{value: 'magento2', label: 'Magento 2', hint: '36 skills · 18 commands · 2 personas · docs guard hook'},
 						{value: 'codegraph', label: 'CodeGraph tools', hint: 'read-only explore/node/status — works in plan mode'},
+						...(chosen === 'global'
+							? [{value: 'cursor', label: 'Cursor provider', hint: 'native Cursor provider via local loopback proxy (global only)'}]
+							: []),
 						{value: 'gh', label: 'GitHub tools', hint: 'all of gh — read-only calls need no prompt'},
 						{value: 'orca', label: 'Orca tools', hint: 'all of orca — worktrees, terminals, artifacts'},
 					],
-				}),
+				});
+			},
 		},
 		{onCancel: cancel},
 	);
 
 	const selection = {magento2: answers.packs.includes('magento2'), mods: answers.packs.filter(v => v !== 'magento2')};
-	const removals = removeObserved(scopeDir({...opts, scope: answers.scope}), selection, opts);
-	if (removals.length > 0) p.log.info(`removing (deselected): ${removals.join(', ')}`);
 
 	// Per-missing-CLI confirm: one question per selected pack whose CLI is absent.
 	const usableMods = [];
 	for (const name of selection.mods) {
 		const cli = MODS[name].cli;
-		if (onPath(cli)) {
+		if (cli === null || onPath(cli)) {
 			usableMods.push(name);
 			continue;
 		}
@@ -789,6 +2722,9 @@ async function wizard(opts) {
 		for (const problem of plan.problems) p.log.error(problem);
 		return p.outro('Nothing written.');
 	}
+
+	const removals = await removeObserved(scopeDir({...opts, scope: answers.scope}), selection, {...opts, scope: answers.scope});
+	if (removals.length > 0) p.log.info(`removing (deselected): ${removals.join(', ')}`);
 
 	const target = scopeLabel({...opts, scope: answers.scope}, plan.ccDir);
 	p.note(
@@ -827,20 +2763,26 @@ async function main(argv) {
 	}
 	const [command, ...rest] = argv[0].startsWith('-') ? ['install', ...argv] : argv;
 	const opts = parseArgs(rest);
+	if (process.exitCode) return;
 	if (opts.help || command === 'help') {
 		usage();
 	} else if (command === 'uninstall' || command === 'remove') {
-		uninstall(opts);
+		await uninstall(opts);
 	} else if (command === 'status') {
 		status(opts);
 	} else if (command === 'install') {
+		const blockedMod = findGlobalOnlyConflict(opts, opts.mods);
+		if (blockedMod) {
+			fail(`${blockedMod} is a global-only mod; run proflow install --global --mod ${blockedMod}`);
+			return;
+		}
 		const isTty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
 		if (opts.dryRun || opts.yes || !isTty) {
 			if (!isTty && !opts.yes && !opts.dryRun) {
 				fail('not a TTY — re-run with --yes (or pass flags) so nothing is installed by surprise');
 			} else {
-				const observed = detectInstalled(scopeDir(opts)).packs;
-		install(opts, {magento2: opts.magento2 ?? observed.magento2, mods: opts.mods ?? observed.mods});
+				const observed = detectInstalled(scopeDir(opts), {scope: opts.scope}).packs;
+				await install(opts, {magento2: opts.magento2 ?? observed.magento2, mods: opts.mods ?? observed.mods});
 			}
 		} else {
 			await wizard(opts);
