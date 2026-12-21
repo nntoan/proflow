@@ -1,0 +1,35 @@
+{
+	"name": "@ultra-cmd/mod-cursor",
+	"version": "0.1.21",
+	"description": "Native Cursor provider pack for Command Code — direct HTTP/2 Connect-RPC bridge, local loopback proxy, and /cursor management mod.",
+	"license": "MIT",
+	"type": "module",
+	"engines": {
+		"node": ">=22.13"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/nntoan/proflow.git",
+		"directory": "packages/mod-cursor"
+	},
+	"publishConfig": {
+		"access": "public"
+	},
+	"commandcode": {
+		"mods": [
+			"./mods/cursor.ts"
+		]
+	},
+	"files": [
+		"mods/",
+		"scripts/",
+		"LICENSE"
+	],
+	"keywords": [
+		"commandcode",
+		"commandcode-mod",
+		"cursor",
+		"provider",
+		"proflow"
+	]
+}
